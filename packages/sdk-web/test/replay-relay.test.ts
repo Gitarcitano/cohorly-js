@@ -4,6 +4,7 @@ import type { IframeRelay, IframeRelayDeps } from "../src/replay/relay.js";
 import { normalizeIframeOrigins, startIframeRelay } from "../src/replay/relay.js";
 import { recordOptions } from "../src/replay/replay.js";
 import { SESSION_KEY } from "../src/replay/session.js";
+import { clearAllCookies } from "./cookies.js";
 
 // Child side of cross-origin iframe recording (VEL-2152). jsdom runs the test
 // in the top frame, so the parent window is another real window (an
@@ -188,6 +189,7 @@ describe("iframe relay through init() (child)", () => {
     posted = [];
     // The previous test's afterEach opted out, and that persists.
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     // A parent on another origin: reading its document throws, like the browser's SecurityError.
     const crossOriginParent = {

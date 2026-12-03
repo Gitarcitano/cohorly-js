@@ -7,6 +7,7 @@ import {
   init,
   MAX_EXCEPTIONS_PER_FINGERPRINT,
 } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 const API_HOST = "https://ingest.example.com";
 
@@ -50,6 +51,7 @@ function boom(message = "boom", frame = "render"): Error {
 describe("one $exception per error seen by both a global handler and captureException", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     resetCrossSourceDedup();
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(1_000_000);

@@ -1,5 +1,12 @@
 # @cohorly/core
 
+## 0.7.0
+
+### Minor Changes
+
+- 9e9d277: New `consoleRecorder()` and `formatConsoleMessage()` (session replay `$console` lines: formatting, scrub and the per-minute limit), moved from `@cohorly/web` so the React Native SDK shares them. `ConsoleSink.sdkPrefixes` names the SDK's own line prefixes.
+- e372d2b: New `urlSanitizer()` helper and `sanitizeUrl` client option type: an app's URL hook with the web SDK's semantics (a hook that throws or returns a non-string yields "", never the original URL), for SDKs built on core.
+
 ## 0.6.0
 
 ### Minor Changes

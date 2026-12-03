@@ -12,6 +12,7 @@ import {
 } from "../src/replay/canvas.js";
 import { MAX_CHUNK_BYTES, recordOptions } from "../src/replay/replay.js";
 import { canvasSettings, SESSION_KEY } from "../src/replay/session.js";
+import { clearAllCookies } from "./cookies.js";
 
 // Canvas recording (VEL-2155). jsdom has no canvas: a stand-in for
 // @rrweb/record hands the SDK the events the real one emits, and the real
@@ -565,6 +566,7 @@ describe("through the SDK", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     rr.record.mockClear();
     rr.state.snapshots = 0;

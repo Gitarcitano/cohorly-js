@@ -1,5 +1,5 @@
 import type { CohorlyTransport } from "@cohorly/core";
-import { fetchTransport } from "@cohorly/core";
+import { webTransport } from "./transport.js";
 
 /**
  * Best-effort transport used when the page is being unloaded/hidden. Prefers
@@ -19,5 +19,5 @@ export const beaconTransport: CohorlyTransport = (url, body) => {
       ? Promise.resolve()
       : Promise.reject(new Error("cohorly: sendBeacon was rejected by the browser"));
   }
-  return fetchTransport(url, body);
+  return webTransport(url, body);
 };

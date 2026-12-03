@@ -1,6 +1,7 @@
 import type {
   BreadcrumbInput,
   CaptureExceptionOptions,
+  CohorlyStorage,
   ExceptionListEntry,
   FlagDetails,
   FlagPersistenceMode,
@@ -10,7 +11,7 @@ import type {
   PeopleProperties,
   TrackedEvent,
 } from "@cohorly/core";
-import { buildExceptionList, CohorlyClient, fetchTransport } from "@cohorly/core";
+import { buildExceptionList, CohorlyClient } from "@cohorly/core";
 import { getAttributionProperties, initAttribution } from "./attribution.js";
 import type { AutocaptureConfig, AutocaptureOption } from "./autocapture.js";
 import { setupAutocapture } from "./autocapture.js";
@@ -23,6 +24,7 @@ import {
   isGlobalRepeatInSameRun,
   markExceptionQueued,
   resetExceptionRateLimit,
+  sanitizeFrameUrls,
   setupExceptionCapture,
 } from "./exceptions.js";
 import {
@@ -34,7 +36,10 @@ import type { IframeRelay } from "./replay/relay.js";
 import { normalizeIframeOrigins, startIframeRelay } from "./replay/relay.js";
 import type { ReplayController, SessionReplayOptions } from "./replay/session.js";
 import { replayWanted, SESSION_KEY, startSessionReplay } from "./replay/session.js";
-import { localStorageAdapter, sessionStorageAdapter } from "./storage.js";
+import type { WebPersistenceMode } from "./storage.js";
+import { createWebStorage, localStorageAdapter, sessionStorageAdapter } from "./storage.js";
+import { webFlagsFetcher, webTransport } from "./transport.js";
+import { setUrlSanitizer } from "./url.js";
 
 export interface CohorlyWebOptions {
   /**
@@ -43,6 +48,18 @@ export interface CohorlyWebOptions {
    * different deployment.
    */
   apiHost?: string;
+  /**
+   * Rewrites every URL the SDK sends, before anything is derived from it:
+   * `$current_url` on every event, the pageview's URL, domain, path and
+   * search, `$referrer`/`$initial_referrer`, autocapture's `$el_href`,
+   * breadcrumb URLs, and in session replay the page URL, `$network` URLs and
+   * `href`/`src`/`srcset` attributes. Use it to replace ids in paths
+   * (`/admin/users/8f2c` -> `/admin/users/:id`). Gets the URL as the SDK
+   * would send it (replay's without query or fragment); a throw or a
+   * non-string sends "" (never the original). A first-touch
+   * referrer stored earlier is rewritten as it is sent, never in storage.
+   */
+  sanitizeUrl?: (url: string) => string;
   flushIntervalMs?: number;
   batchSize?: number;
   debug?: boolean;
@@ -135,13 +152,59 @@ export interface CohorlyWebOptions {
    * Session replay with rrweb (loaded on demand, only when this session
    * records). `sampleRate` records whole sessions; `onErrorSampleRate` keeps
    * the last 30 to 60 seconds in memory and sends them when an exception is
-   * captured (needs `captureExceptions` or `captureException()`). Inputs are always masked, `[data-cohorly-mask]` text is masked
+   * captured (needs `captureExceptions` or `captureException()`). Inputs are always masked, `[data-cohorly-mask]` text and
+   * text attributes (`data-*`, `title`, `alt`, `aria-label`, ..., plus `maskAttributes`) are masked
    * and `[data-cohorly-block]` elements are never recorded. When set (with a
    * rate above 0, or `remoteConfig`), every event carries `$session_id`. `allowedIframeOrigins`
    * records cross-origin iframes that run the SDK and list this page back.
    * `remoteConfig: true` lets the project's saved settings override the rates.
    */
   sessionReplay?: SessionReplayOptions;
+  /**
+   * Where the identity (`distinct_id`, `$device_id`, the anonymous and
+   * opt-out flags and the first touch) is kept. Default
+   * `"localStorage+cookie"`: localStorage plus the first-party cookie
+   * `cohorly_id`, so every subdomain of the site shares one identity. An
+   * install that only had localStorage keeps its ids and gains the cookie.
+   * `"cookie"` keeps the identity in the cookie only; `"localStorage"` never
+   * reads or writes a cookie. Queues, flags, super properties and timed
+   * events always stay in localStorage.
+   */
+  persistence?: WebPersistenceMode;
+  /**
+   * Set the identity cookie on the widest domain the browser accepts
+   * (`.example.com`), so `app.` and `www.` share it. Default true. Ignored
+   * on localhost, IP addresses and single-label hosts.
+   */
+  crossSubdomainCookie?: boolean;
+  /** Explicit cookie domain, e.g. `".example.com"`; wins over `crossSubdomainCookie`. */
+  cookieDomain?: string;
+  /**
+   * Explicit identity cookie name; wins over automatic per-project scoping
+   * (`cohorly_id_<hash>` when `token` is set). Set this when using a proxy
+   * that injects `token` server-side and hosting multiple Cohorly projects on
+   * subdomains of the same parent domain.
+   */
+  cookieName?: string;
+  /** `Secure` attribute of the identity cookie. Default: on when the page is https. */
+  secureCookie?: boolean;
+  /** Identity cookie lifetime in days. Default 365. */
+  cookieExpirationDays?: number;
+  /**
+   * Device id to start from when this browser has no identity yet in
+   * localStorage nor in the cookie, e.g. the value `readCohorlyDeviceId()`
+   * read on the server from the proxy's `HttpOnly` cookie. Never replaces an
+   * existing identity. Must match `/^[A-Za-z0-9._:-]{1,128}$/`, else ignored.
+   */
+  initialDeviceId?: string;
+  /**
+   * Keep the `@cohorly/nextjs` proxy's `HttpOnly` device cookie in step:
+   * `reset()` sends `POST {apiHost}/device/reset` with the new device id and
+   * `optOutTracking()` sends it with `{ clear: true }`. Best effort, never
+   * throws. Default false; only turn it on when `apiHost` is that proxy with
+   * `deviceCookie` enabled.
+   */
+  syncDeviceCookie?: boolean;
 }
 
 /**
@@ -176,6 +239,8 @@ export interface Cohorly {
   people: PeopleProperties;
   flush(): Promise<void>;
   getDistinctId(): string;
+  /** The persisted device id stamped as `$device_id` (survives identify(), reset() mints a new one). */
+  getDeviceId(): string;
   isAnonymous(): boolean;
   /** Re-evaluate feature flags for the current distinct id. Never rejects. */
   reloadFeatureFlags(): Promise<void>;
@@ -243,7 +308,7 @@ export function getProfileDefaults(): Record<string, unknown> {
   for (const key of ["$os", "$browser", "$browser_version"] as const) {
     if (device[key] !== undefined) out[key] = device[key];
   }
-  const attribution = getAttributionProperties(localStorageAdapter);
+  const attribution = getAttributionProperties(webStorage);
   for (const key of ["$initial_referrer", "$initial_referring_domain"] as const) {
     if (attribution[key] !== undefined) out[key] = attribution[key];
   }
@@ -251,6 +316,12 @@ export function getProfileDefaults(): Record<string, unknown> {
 }
 
 let activeClient: CohorlyClient | null = null;
+/** The storage of the current init() (identity cookie included); localStorage before init. */
+let webStorage: CohorlyStorage = localStorageAdapter;
+/** `syncDeviceCookie` of the current init(). */
+let syncDeviceCookie = false;
+/** In-flight `/device/reset` call that post-reset transport sends await. */
+let pendingDeviceReset: Promise<void> | null = null;
 let debugEnabled = false;
 let exceptionTeardown: (() => void) | null = null;
 let replayController: ReplayController | null = null;
@@ -278,6 +349,7 @@ function captureExceptionList(
   source: ErrorSource = "manual",
 ): TrackedEvent | null {
   const client = ensureClient();
+  sanitizeFrameUrls(list);
   // Before the rate limit: a duplicate must not use up the quota of 10.
   if (
     (source === "global" && isGlobalRepeatInSameRun(list)) ||
@@ -298,7 +370,7 @@ function captureExceptionList(
     ...options,
     properties: {
       ...getDefaultProperties(),
-      ...getAttributionProperties(localStorageAdapter),
+      ...getAttributionProperties(webStorage),
       ...options.properties,
     },
   });
@@ -323,12 +395,19 @@ export const cohorly: Cohorly = {
   track(event, properties = {}) {
     ensureClient().track(event, {
       ...getDefaultProperties(),
-      ...getAttributionProperties(localStorageAdapter),
+      ...getAttributionProperties(webStorage),
       ...properties,
     });
   },
   identify(id) {
-    return ensureClient().identify(id);
+    const client = ensureClient();
+    const changing = id !== client.getDistinctId();
+    const pending = client.identify(id);
+    if (changing) {
+      webStorage.set("cohorly_identified_at", nextIdentityTs(webStorage));
+      webStorage.remove("cohorly_reset_at");
+    }
+    return pending;
   },
   reset() {
     const client = ensureClient();
@@ -337,6 +416,9 @@ export const cohorly: Cohorly = {
     // Suspended by an iframe relay: the resumed recording must not continue the outgoing identity's session.
     if (ownReplaySuspended) sessionStorageAdapter.remove(SESSION_KEY);
     client.reset();
+    webStorage.set("cohorly_reset_at", nextIdentityTs(webStorage));
+    webStorage.remove("cohorly_identified_at");
+    if (syncDeviceCookie) sendDeviceReset(client, { device_id: client.getDeviceId() });
   },
   register(props) {
     ensureClient().register(props);
@@ -367,6 +449,9 @@ export const cohorly: Cohorly = {
   },
   getDistinctId() {
     return ensureClient().getDistinctId();
+  },
+  getDeviceId() {
+    return ensureClient().getDeviceId();
   },
   isAnonymous() {
     return ensureClient().isAnonymous();
@@ -409,7 +494,9 @@ export const cohorly: Cohorly = {
     ensureClient().addBreadcrumb(crumb);
   },
   optOutTracking() {
-    ensureClient().optOutTracking();
+    const client = ensureClient();
+    client.optOutTracking();
+    if (syncDeviceCookie) sendDeviceReset(client, { clear: true });
     // Recording does not resume on optInTracking(), only on the next init().
     replayController?.optOut();
     replayController = null;
@@ -428,6 +515,45 @@ export const cohorly: Cohorly = {
     return ensureClient().hasOptedOutTracking();
   },
 };
+
+function nextIdentityTs(storage: CohorlyStorage): string {
+  const prev = Math.max(
+    Number(storage.get("cohorly_reset_at") ?? 0) || 0,
+    Number(storage.get("cohorly_identified_at") ?? 0) || 0,
+  );
+  return String(Math.max(Date.now(), prev + 1));
+}
+
+/**
+ * Best effort `POST {apiHost}/device/reset` to the `@cohorly/nextjs` proxy
+ * (`syncDeviceCookie`): rotates or clears its `HttpOnly` device cookie. Never
+ * throws and never rejects; queued behind `pendingDeviceReset` so a post-reset
+ * `/track` or `/alias` waits for the cookie rotation to finish first.
+ */
+function sendDeviceReset(client: CohorlyClient, body: { device_id: string } | { clear: true }): void {
+  try {
+    if (typeof fetch !== "function") return;
+    const promise = Promise.resolve(
+      fetch(`${client.getApiHost()}/device/reset`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        credentials: "same-origin",
+        keepalive: true,
+      }),
+    )
+      .then(() => undefined)
+      .catch(() => {
+        /* best effort */
+      })
+      .finally(() => {
+        if (pendingDeviceReset === promise) pendingDeviceReset = null;
+      });
+    pendingDeviceReset = promise;
+  } catch {
+    /* best effort */
+  }
+}
 
 let unloadTeardown: (() => void) | null = null;
 /** The SPA pageview subscription of the current init() (a later init() replaces it). */
@@ -469,10 +595,33 @@ export function init(options: CohorlyWebOptions): Cohorly {
   iframeRelay?.dispose();
   iframeRelay = null;
   ownReplaySuspended = false;
+  setUrlSanitizer(options.sanitizeUrl, (...args: unknown[]) => {
+    if (options.debug) console.warn("[cohorly]", ...args);
+  });
+  webStorage = createWebStorage({
+    persistence: options.persistence,
+    crossSubdomainCookie: options.crossSubdomainCookie,
+    cookieDomain: options.cookieDomain,
+    cookieName: options.cookieName,
+    token: options.token,
+    secureCookie: options.secureCookie,
+    cookieExpirationDays: options.cookieExpirationDays,
+    initialDeviceId: options.initialDeviceId,
+  });
+  syncDeviceCookie = options.syncDeviceCookie === true;
+  pendingDeviceReset = null;
+  const transport = syncDeviceCookie
+    ? async (url: string, body: unknown) => {
+        if (pendingDeviceReset) await pendingDeviceReset;
+        return webTransport(url, body);
+      }
+    : webTransport;
   activeClient = new CohorlyClient({
     apiHost: options.apiHost,
-    storage: localStorageAdapter,
-    transport: fetchTransport,
+    storage: webStorage,
+    // Simple requests (text/plain, no custom header): no CORS preflight.
+    transport,
+    fetcher: webFlagsFetcher,
     flushIntervalMs: options.flushIntervalMs,
     batchSize: options.batchSize,
     debug: options.debug,
@@ -502,7 +651,7 @@ export function init(options: CohorlyWebOptions): Cohorly {
 
   // Attribution: register UTM super props + persist first-touch (before any
   // event fires so pageviews carry the attribution props).
-  initAttribution(localStorageAdapter, {
+  initAttribution(webStorage, {
     register: (props) => activeClient?.register(props),
     setOnce: (props) => activeClient?.people.setOnce(props),
   });
@@ -642,6 +791,8 @@ export {
   MAX_EXCEPTIONS_PER_FINGERPRINT,
 } from "./exceptions.js";
 export { getPageviewProperties, PAGEVIEW_EVENT } from "./pageview.js";
+export type { WebPersistenceMode, WebStorageOptions } from "./storage.js";
+export { createWebStorage, IDENTITY_COOKIE, identityCookieName, resolveCookieDomain } from "./storage.js";
 export type {
   NetworkEntry,
   NetworkMessage,

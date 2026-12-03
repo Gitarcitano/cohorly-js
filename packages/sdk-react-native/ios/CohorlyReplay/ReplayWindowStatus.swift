@@ -8,7 +8,8 @@
 // posthog-android.
 // Changed: one status for the recorded window; it keeps the wireframes last sent and turns a
 // capture into Meta + FullSnapshot or one Mutation (the diff by wireframe id), or nothing;
-// no image hash, keyboard or screenshot state.
+// a touch is resolved against the last snapshot sent (`hitTest`, VEL-2228); no image hash,
+// keyboard or screenshot state (the keyboard is `ReplayKeyboardTracker`).
 //
 // Copyright (c) 2023 PostHog. Licensed under the MIT License:
 //
@@ -67,14 +68,53 @@ final class ReplayWindowStatus {
         self.sessionId == sessionId && lastSnapshot != nil
     }
 
-    /// The wireframe id touches carry: the screenshot's when the last
-    /// snapshot is one (screenshot mode, as on Android), else 0 (the player
-    /// maps it to the screen root).
-    var touchTargetId: Int {
-        guard let snapshot = lastSnapshot, snapshot.count == 1, let only = snapshot.first,
-              only.type == ReplayWireframe.screenshotType
-        else { return 0 }
-        return only.id
+    /// The id of the deepest wireframe of the last snapshot sent under the
+    /// point (`x`, `y` in points from the window's top left, the wireframes'
+    /// space), 0 (the screen root) when none: the last root first, the last
+    /// child (drawn on top) first. A subtree that draws nothing (a `div`
+    /// with no background, border or bar, and nothing drawn under it) is not
+    /// a target: UIKit lays such pass-through layers over the whole screen
+    /// (a navigation controller's), and they would take every touch. In
+    /// screenshot mode the one wireframe covers the window, so a touch on it
+    /// answers the screenshot's id.
+    func hitTest(x: Int, y: Int) -> Int {
+        guard let roots = lastSnapshot else { return 0 }
+        var drawn: [Int: Bool] = [:]
+        for root in roots.reversed() {
+            if let id = Self.deepest(at: x, y, in: root, drawn: &drawn) { return id }
+        }
+        return 0
+    }
+
+    private static func deepest(at x: Int, _ y: Int, in wireframe: ReplayWireframe, drawn: inout [Int: Bool]) -> Int? {
+        // The children first, whatever the parent's bounds: a view that does
+        // not clip keeps children outside its rectangle (`WireframeBuilder`).
+        for child in (wireframe.childWireframes ?? []).reversed() {
+            if let id = deepest(at: x, y, in: child, drawn: &drawn) { return id }
+        }
+        guard x >= wireframe.x, y >= wireframe.y,
+              x < wireframe.x + wireframe.width, y < wireframe.y + wireframe.height,
+              draws(wireframe, memo: &drawn)
+        else { return nil }
+        return wireframe.id
+    }
+
+    /// True when `wireframe` or anything under it is drawn.
+    private static func draws(_ wireframe: ReplayWireframe, memo: inout [Int: Bool]) -> Bool {
+        if let known = memo[wireframe.id] { return known }
+        var result = wireframe.type != "div"
+        if !result, let style = wireframe.style {
+            result = style.backgroundColor != nil || style.bar != nil
+                || ((style.borderWidth ?? 0) > 0 && style.borderColor != nil)
+        }
+        if !result {
+            for child in wireframe.childWireframes ?? [] where draws(child, memo: &memo) {
+                result = true
+                break
+            }
+        }
+        memo[wireframe.id] = result
+        return result
     }
 
     /// The events `capture` turns into; empty when nothing changed.

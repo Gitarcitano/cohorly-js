@@ -42,7 +42,7 @@ cohorly.track("Button Clicked", { button: "checkout" });
 
 | Member | Signature | Notes |
 | --- | --- | --- |
-| `init` | `(options: CohorlyWebOptions) => Cohorly` | All optional: `apiHost` (defaults to the hosted API), `token`, `flushIntervalMs`, `batchSize`, `debug`, `trackPageviews`, `autocapture`, `superProperties`, and error tracking: `captureExceptions`, `release`, `dist`, `beforeSendException`, `maxExceptionQueueSize`. |
+| `init` | `(options: CohorlyWebOptions) => Cohorly` | All optional: `apiHost` (defaults to the hosted API), `token`, `flushIntervalMs`, `batchSize`, `debug`, `trackPageviews`, `autocapture`, `superProperties`, `sanitizeUrl` (see "URLs with personal data"), `sessionReplay`, and error tracking: `captureExceptions`, `release`, `dist`, `beforeSendException`, `maxExceptionQueueSize`. |
 | `cohorly.track` | `(event, properties?) => void` | Merges in device (`$browser`/`$browser_version`/`$os`/`$device`/`$screen_*`/`$lib_version`), `$current_url`, and attribution (`$referrer`/`$referring_domain`/`$initial_*`/`$search_engine`/`mp_keyword`) props automatically. |
 | `cohorly.identify` | `(id: string) => Promise<void>` | |
 | `cohorly.reset` | `() => void` | |
@@ -176,6 +176,7 @@ init({
     sampleRate: 0.1, // record 10% of sessions whole
     onErrorSampleRate: 1, // of the rest, keep the last 30 to 60 s and send them on an error
     maskTextSelector: ".pii", // optional, added to [data-cohorly-mask]
+    maskAttributes: ["data-tooltip"], // optional, added to the masked attributes
     blockSelector: ".ads", // optional, added to [data-cohorly-block]
     console: true, // default; false records no console lines
   },
@@ -252,6 +253,14 @@ Privacy defaults, which cannot be turned off:
 - Every input value is masked: every input type (`hidden` and `password`
   included), textarea and select.
 - Text inside `[data-cohorly-mask]` (plus your `maskTextSelector`) is masked.
+- Inside those elements, on the element and everything in it, attributes
+  that carry text are masked the same way (each non-space character becomes
+  `*`, same length): `data-*`, `title`, `alt`, `aria-label`,
+  `aria-description`, `placeholder`, `value`, plus your `maskAttributes`
+  (added, never replacing; case-insensitive; a trailing `*` is a prefix,
+  `"aria-*"`). `href`, `src` and `srcset` there lose their query and
+  fragment (`mailto:`/`tel:` keep only the scheme). `class`, `id` and `style`
+  never change, so the layout replays as it was.
 - `[data-cohorly-block]` elements (plus your `blockSelector`) are never
   recorded; the replay shows a placeholder of the same size.
 - The page URL is recorded without its query string or fragment.
@@ -283,6 +292,54 @@ The console is recorded by default and can be turned off:
 <div data-cohorly-block>card form</div>
 <p data-cohorly-mask>Signed in as jane@example.com</p>
 ```
+
+**URLs with personal data.** The query is left out of replay URLs, but not
+the path. `sanitizeUrl` (top level of `init()`) rewrites every URL the SDK
+sends: `$current_url` on every event, the pageview's URL, domain, path and
+search, `$referrer`/`$initial_referrer` and their domains (a first touch
+stored by an earlier version included), autocapture's `$el_href`, error
+tracking breadcrumbs and stack frame URLs, and in replays the page URL,
+`$network` URLs (after the query is cut) and every `href`/`src`/`srcset`
+(also `data:` and `blob:` URLs, which are never cut; a plain `#icon` reference is
+left alone, a hash route such as `#/users/8f2c` is not). The attributes are `href`, `src`, `srcset`, `xlink:href`,
+`action`, `formaction`, `poster` and `cite`. A function that throws or returns a non-string sends the URL
+empty, never as it was. `network.redact` covers headers and bodies only, not
+the URL. Not rewritten: `object[data]`, `background` and `url()` inside
+`style`.
+
+Stack frames carry the URLs of your scripts, and symbolication matches them
+to the uploaded source maps: return script URLs resolvable. Rewrite only the
+id segment of a route (`/users/8f2c1e` -> `/users/:id`), never the path of
+a `.js` file.
+
+A cross-origin iframe records with its own options: a `data-cohorly-mask`
+around the `<iframe>` in the parent does not reach what happens inside it,
+so the page inside the iframe marks its own elements. A same-origin iframe
+inside a masked element is masked whole.
+
+A backoffice page at `/admin/users/8f2c1e`:
+
+```html
+<section data-cohorly-mask>
+  <h1 data-text="Maria Souza" title="Maria Souza">Maria Souza</h1>
+  <a href="mailto:maria@example.com">maria@example.com</a>
+  <img src="/avatars/8f2c1e.png?sig=abc" alt="Maria Souza">
+</section>
+<div data-cohorly-block>documents</div>
+```
+
+```ts
+init({
+  token: "<project token>",
+  sanitizeUrl: (url) => url.replace(/\/(users|avatars)\/[^/?#.]+/, "/$1/:id"),
+  sessionReplay: { sampleRate: 0.1 },
+});
+```
+
+The replay shows `***** *****` for the heading, its `data-text` and `title`
+and the image's `alt`, the link as `mailto:`, the image as
+`/avatars/:id.png`, the page as `/admin/users/:id` and no documents; events
+carry `/admin/users/:id`.
 
 **Network headers and bodies.** `network` records request and response
 headers and/or bodies (both `false` by default) for the URLs in `allowUrls`
@@ -404,6 +461,11 @@ contract:
 - **413** halves the effective batch size and retries smaller (no data loss).
 - **400** drops the offending batch (it will never succeed).
 - **401** keeps the queue and backs off at the max delay.
+
+Every request is a CORS simple request: the JSON body goes as
+`text/plain;charset=UTF-8` with no custom header (`/replay` takes the token
+and `compression=gzip` in the query), so a cross-origin `apiHost` costs no
+preflight.
 
 The persisted queue is capped at `maxQueueSize` (default 1000), dropping the
 oldest events on overflow. Pass `maxQueueSize` / `maxRetryDelayMs` to `init()` to

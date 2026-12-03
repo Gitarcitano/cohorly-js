@@ -1,7 +1,10 @@
 import type { CohorlyStorage } from "@cohorly/core";
+import { hasUrlSanitizer, sanitizeUrl } from "./url.js";
 
 /** localStorage key holding the persisted first-touch attribution blob (set once). */
 const KEY_FIRST_TOUCH = "cohorly_first_touch";
+/** Set on a blob whose referrer already went through `sanitizeUrl` when it was stored. */
+const SANITIZED_MARK = "$sanitized";
 
 /**
  * Campaign query params captured as super properties and (with an `initial_`
@@ -108,17 +111,17 @@ interface FirstTouch {
   [key: string]: string; // initial_<campaign param>
 }
 
-/** The blob is written once and never mutated, so cache the parse per storage. */
-const firstTouchCache = new WeakMap<CohorlyStorage, FirstTouch>();
+/** The parse is cached per storage and reused while the stored string is the same. */
+const firstTouchCache = new WeakMap<CohorlyStorage, { raw: string; blob: FirstTouch }>();
 
 function readFirstTouch(storage: CohorlyStorage): FirstTouch | null {
-  const cached = firstTouchCache.get(storage);
-  if (cached) return cached;
   const raw = storage.get(KEY_FIRST_TOUCH);
   if (!raw) return null;
+  const cached = firstTouchCache.get(storage);
+  if (cached?.raw === raw) return cached.blob;
   try {
     const blob = JSON.parse(raw) as FirstTouch;
-    firstTouchCache.set(storage, blob);
+    firstTouchCache.set(storage, { raw, blob });
     return blob;
   } catch {
     return null;
@@ -133,19 +136,24 @@ function readFirstTouch(storage: CohorlyStorage): FirstTouch | null {
 function ensureFirstTouch(
   storage: CohorlyStorage,
   referrer: string,
+  hadReferrer: boolean,
   utm: Record<string, string>,
 ): { blob: FirstTouch; created: boolean } {
   const existing = readFirstTouch(storage);
   if (existing) return { blob: existing, created: false };
   const blob: FirstTouch = {
-    $initial_referrer: referrer || DIRECT,
-    $initial_referring_domain: referrer ? referringDomain(referrer) : DIRECT,
+    // A referrer the app's `sanitizeUrl` emptied is still a referrer: "" and no
+    // domain, never "$direct", which would claim there was none.
+    $initial_referrer: referrer || (hadReferrer ? "" : DIRECT),
+    $initial_referring_domain: referrer ? referringDomain(referrer) : hadReferrer ? "" : DIRECT,
   };
   for (const key of CAMPAIGN_PARAMS) {
     if (utm[key]) blob[`initial_${key}`] = utm[key];
   }
-  storage.set(KEY_FIRST_TOUCH, JSON.stringify(blob));
-  firstTouchCache.set(storage, blob);
+  if (hasUrlSanitizer()) blob[SANITIZED_MARK] = "1";
+  const raw = JSON.stringify(blob);
+  storage.set(KEY_FIRST_TOUCH, raw);
+  firstTouchCache.set(storage, { raw, blob });
   return { blob, created: true };
 }
 
@@ -156,14 +164,20 @@ export interface AttributionEnv {
   referrer: string;
 }
 
-function currentEnv(env?: Partial<AttributionEnv>): AttributionEnv {
+interface ResolvedEnv extends AttributionEnv {
+  /** Whether the page had a referrer before `sanitizeUrl` (then `referrer` is its output). */
+  hadReferrer: boolean;
+}
+
+/** The referrer goes through `sanitizeUrl` before anything is derived from it. */
+function currentEnv(env?: Partial<AttributionEnv>): ResolvedEnv {
   const search =
     env?.search ??
     (typeof location !== "undefined" ? location.search : "");
   const referrer =
     env?.referrer ??
     (typeof document !== "undefined" ? document.referrer : "");
-  return { search, referrer };
+  return { search, referrer: referrer ? sanitizeUrl(referrer) : referrer, hadReferrer: referrer !== "" };
 }
 
 export interface AttributionHooks {
@@ -185,14 +199,15 @@ export function initAttribution(
   hooks: AttributionHooks,
   env?: Partial<AttributionEnv>,
 ): void {
-  const { search, referrer } = currentEnv(env);
+  const { search, referrer, hadReferrer } = currentEnv(env);
 
   const utm = parseUtm(search);
   if (Object.keys(utm).length > 0) hooks.register(utm);
 
-  const { blob, created } = ensureFirstTouch(storage, referrer, utm);
+  const { blob, created } = ensureFirstTouch(storage, referrer, hadReferrer, utm);
   if (created) {
-    void hooks.setOnce({ ...blob });
+    const { [SANITIZED_MARK]: _mark, ...props } = blob;
+    void hooks.setOnce(props);
   }
 }
 
@@ -209,9 +224,27 @@ export function getAttributionProperties(
   const { referrer } = currentEnv(env);
   const props: Record<string, unknown> = { ...parseReferrer(referrer) };
   const firstTouch = readFirstTouch(storage);
-  if (firstTouch) {
-    props.$initial_referrer = firstTouch.$initial_referrer;
-    props.$initial_referring_domain = firstTouch.$initial_referring_domain;
-  }
+  if (firstTouch) Object.assign(props, initialReferrerProps(firstTouch));
   return props;
+}
+
+/**
+ * The persisted first-touch referrer as sent. A blob written before
+ * `sanitizeUrl` existed (or before the app set it) holds the raw referrer,
+ * so it goes through the hook on every emit and the domain is derived from
+ * what comes out. A blob stored with the hook already set carries
+ * {@link SANITIZED_MARK} and is sent as stored, so a hook that is not
+ * idempotent runs once. The blob itself is never rewritten.
+ */
+function initialReferrerProps(firstTouch: FirstTouch): Record<string, string> {
+  const stored = firstTouch.$initial_referrer;
+  if (!hasUrlSanitizer() || firstTouch[SANITIZED_MARK] === "1" || typeof stored !== "string" || stored === DIRECT) {
+    return {
+      $initial_referrer: stored,
+      $initial_referring_domain: firstTouch.$initial_referring_domain,
+    };
+  }
+  const referrer = sanitizeUrl(stored);
+  // "" stays "" with no domain: referringDomain("") reads as $direct, which would claim there was no referrer.
+  return { $initial_referrer: referrer, $initial_referring_domain: referrer ? referringDomain(referrer) : "" };
 }

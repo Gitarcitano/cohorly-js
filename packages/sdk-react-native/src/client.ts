@@ -9,6 +9,7 @@ import {
   ExceptionRateLimiter,
   METRIC_EVENT,
   MetricsAggregator,
+  urlSanitizer,
 } from "@cohorly/core";
 import {
   deriveDeviceInfo,
@@ -26,6 +27,7 @@ import {
 } from "./exceptions/hermes-stack.js";
 import { buildNativeCrashConfig, writeNativeCrashConfig } from "./exceptions/native-crashes.js";
 import { readExpoUpdates, resolveRelease } from "./exceptions/release.js";
+import { unwrappedFetch } from "./network.js";
 import { createReplay, type ReplayController } from "./replay/replay.js";
 import { InMemoryStorage } from "./storage.js";
 import type {
@@ -357,7 +359,7 @@ export class CohorlyClient {
     if (options.captureExceptions) teardownExceptionCapture();
     this.apiHost = (options.apiHost ?? DEFAULT_API_HOST).replace(/\/$/, "");
     this.storage = options.storage ?? new InMemoryStorage();
-    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.fetchImpl = options.fetch ?? (unwrappedFetch() as typeof fetch);
     this.flushInterval = options.flushInterval ?? DEFAULT_FLUSH_INTERVAL;
     this.flushAt = options.flushAt ?? DEFAULT_FLUSH_AT;
     this.disabled = options.disabled ?? false;
@@ -403,6 +405,9 @@ export class CohorlyClient {
     }
     this.appStateModule = resolveAppState(options.appState, mods.rn);
 
+    const sanitizeUrl = urlSanitizer(options.sanitizeUrl, (...args) => {
+      if (options.debug) console.warn("[cohorly]", ...args);
+    });
     // Read only when `sessionReplay` asks for it: without it the native
     // replay module is never touched and no event carries `$session_id`.
     this.replay = createReplay(
@@ -416,6 +421,7 @@ export class CohorlyClient {
         maxRetryDelayMs: this.maxRetryDelayMs,
         distinctId: () => this.distinctId,
         onRotate: () => this.syncNativeCrashConfig(),
+        sanitizeUrl,
       },
       this.currentAppState(),
     );
@@ -530,6 +536,7 @@ export class CohorlyClient {
       this.teardownCapture = setupExceptionCapture({
         apiHost: this.apiHost,
         appState: this.appStateModule,
+        sanitizeUrl,
         addBreadcrumb: (crumb) => this.addBreadcrumb(crumb),
         onUnhandledRejection: (reason) =>
           this.captureList(() => buildReactNativeRejectionList(reason, this.platformInfo.os), {
@@ -1245,6 +1252,31 @@ export class CohorlyClient {
     // restart it (the next init() does), like the web SDK.
     this.replay?.optOut();
     this.emitCaptureChange();
+  }
+
+  /**
+   * Stop recording the screen (VEL-2247) without stopping events. What the
+   * recorder captured goes to its session first. Same session, memory only
+   * (a new init() starts unpaused). A no-op when replay is off. Never throws.
+   */
+  pauseSessionReplay(): void {
+    try {
+      this.replay?.pauseRecording();
+    } catch {
+      // Never throws.
+    }
+  }
+
+  /**
+   * Record again after pauseSessionReplay(), from a full snapshot, in the
+   * session then current. A no-op when not paused. Never throws.
+   */
+  resumeSessionReplay(): void {
+    try {
+      this.replay?.resumeRecording();
+    } catch {
+      // Never throws.
+    }
   }
 
   /**

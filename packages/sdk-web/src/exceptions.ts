@@ -23,6 +23,7 @@ import {
 import { observeConsole } from "./console.js";
 import { onNavigation } from "./navigation.js";
 import { observeNetwork, safely, sdkRequestMatcher } from "./network.js";
+import { hasUrlSanitizer, parseUrl, sanitizeUrl } from "./url.js";
 
 export { EXCEPTION_DEDUP_WINDOW_MS, MAX_EXCEPTIONS_PER_FINGERPRINT } from "@cohorly/core";
 
@@ -166,14 +167,40 @@ function syntheticFromErrorEvent(event: ErrorEvent): ExceptionListEntry {
   return entry;
 }
 
+/**
+ * Script URLs of the stack frames through `sanitizeUrl`, in place (the list
+ * is built for this capture). The symbolication of the server matches a
+ * frame's `abs_path` to an uploaded source map, so the app's hook must keep
+ * script URLs resolvable. A frame the hook empties loses both fields.
+ */
+export function sanitizeFrameUrls(list: ExceptionListEntry[]): void {
+  if (!hasUrlSanitizer()) return;
+  for (const entry of list) {
+    for (const frame of entry.stacktrace?.frames ?? []) {
+      for (const key of ["filename", "abs_path"] as const) {
+        const value = frame[key];
+        if (typeof value !== "string" || value === "") continue;
+        const clean = sanitizeUrl(value);
+        if (clean === "") delete frame[key];
+        else frame[key] = clean;
+      }
+    }
+  }
+}
+
 /** Same rule as React Native (`buildRejectionList` in @cohorly/core). */
 export function rejectionList(reason: unknown): ExceptionListEntry[] {
   return buildRejectionList(reason);
 }
 
-/** Path only; a hash route (`#/cart`) counts, a plain fragment or any query never does. */
+/**
+ * Path only; a hash route (`#/cart`) counts, a plain fragment or any query
+ * never does. From the URL after `sanitizeUrl` ("" when it is not a URL).
+ */
 function currentRoute(): string {
-  const { pathname, hash } = location;
+  const url = hasUrlSanitizer() ? parseUrl(sanitizeUrl(location.href)) : location;
+  if (!url) return "";
+  const { pathname, hash } = url;
   return hash.startsWith("#/") ? pathname + hash.split("?")[0] : pathname;
 }
 
@@ -197,8 +224,18 @@ function consoleArg(arg: unknown): string {
   return stringifyValue(arg);
 }
 
-/** What a fetch breadcrumb shows: the path for same-origin requests, origin + path otherwise. */
+/**
+ * What a fetch breadcrumb shows: the path for same-origin requests, origin +
+ * path otherwise. With `sanitizeUrl`, of the absolute URL after it ("" when
+ * that is not a URL).
+ */
 function displayUrl(url: string): string {
+  if (hasUrlSanitizer()) {
+    const absolute = parseUrl(url, location.href);
+    const parsed = absolute ? parseUrl(sanitizeUrl(absolute.href)) : null;
+    if (!parsed) return "";
+    return parsed.origin === location.origin ? parsed.pathname : `${parsed.origin}${parsed.pathname}`;
+  }
   try {
     const parsed = new URL(url, location.href);
     return parsed.origin === location.origin

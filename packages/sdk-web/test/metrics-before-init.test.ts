@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cohorly } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 // Kept alone in its file: any init() in the same module graph would leave an
 // active client behind, and this file needs the module as freshly imported.
@@ -15,6 +16,7 @@ describe("cohorly.metrics before init()", () => {
     const sendBeacon = vi.fn(() => true);
     Object.defineProperty(navigator, "sendBeacon", { value: sendBeacon, configurable: true });
     window.localStorage.clear();
+    clearAllCookies();
 
     expect(() => {
       cohorly.metrics.count("a", 1);

@@ -223,6 +223,22 @@ export function optInTracking(): void {
   sharedInstance?.optInTracking();
 }
 
+/**
+ * Stop recording the screen without stopping events; see
+ * `CohorlyClient.pauseSessionReplay`. A no-op before init() or with replay off.
+ */
+export function pauseSessionReplay(): void {
+  sharedInstance?.pauseSessionReplay();
+}
+
+/**
+ * Record again after `pauseSessionReplay()`, in the current session, from a
+ * full snapshot. A no-op before init() or when not paused.
+ */
+export function resumeSessionReplay(): void {
+  sharedInstance?.resumeSessionReplay();
+}
+
 /** Whether `optOutTracking()` is in force. `false` before init(). */
 export function hasOptedOutTracking(): boolean {
   return sharedInstance?.hasOptedOutTracking() ?? false;

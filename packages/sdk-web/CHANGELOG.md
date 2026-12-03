@@ -1,5 +1,19 @@
 # @cohorly/web
 
+## 0.8.0
+
+### Minor Changes
+
+- 6a1e22f: Session replay masks text attributes (`data-*`, `title`, `alt`, `aria-label`, ...) inside masked elements, with a new `sessionReplay.maskAttributes`; a new `sanitizeUrl` option rewrites every URL the SDK sends; and every request is now a CORS simple request (no preflight).
+
+### Patch Changes
+
+- 9e9d277: Session replay console lines now use `consoleRecorder` from `@cohorly/core`; no change in behavior.
+- e372d2b: Session replay cleans `background`, `<object data>` and every `url(...)` in CSS (inline `style`, style sheets and rrweb's CSS events) like `href`/`src`: cut inside a masked element, through `sanitizeUrl` when set. A masked container around a cross-origin `<iframe>` recorded with `allowedIframeOrigins` now masks the frame's text, inputs and attributes too.
+- Updated dependencies [9e9d277]
+- Updated dependencies [e372d2b]
+  - @cohorly/core@0.7.0
+
 ## 0.7.1
 
 ### Patch Changes

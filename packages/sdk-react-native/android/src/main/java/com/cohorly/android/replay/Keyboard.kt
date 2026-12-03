@@ -21,7 +21,8 @@ internal data class KeyboardState(val open: Boolean, val height: Int) {
 /**
  * Reads the keyboard from the windows' insets (main thread). The first
  * window, from the top, whose `rootWindowInsets` show the IME gives the
- * height; none: closed. Any failure reads as closed.
+ * height; none: closed. Any failure reads as closed, and so does a
+ * keyboard under 1 dp: the player never gets an open keyboard of height 0.
  */
 @TargetApi(Build.VERSION_CODES.O)
 internal object KeyboardReader {
@@ -35,7 +36,9 @@ internal object KeyboardReader {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            return KeyboardState(open = true, height = (heightPx / density).toInt())
+            val heightDp = (heightPx / density).toInt()
+            if (heightDp <= 0) continue
+            return KeyboardState(open = true, height = heightDp)
         }
         return KeyboardState.CLOSED
     }

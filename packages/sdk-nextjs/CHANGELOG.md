@@ -1,5 +1,23 @@
 # @cohorly/nextjs
 
+## 0.4.6
+
+### Patch Changes
+
+- 6480de1: Verified with Next.js 16: the `next` peer range (`>=13`) already accepts it. Next.js 16 does not pass errors thrown in `proxy.ts` to `onRequestError`; the docs now show how to report them from the proxy with `route_type: "proxy"`.
+- Updated dependencies [6480de1]
+  - @cohorly/node@0.5.4
+
+## 0.4.5
+
+### Patch Changes
+
+- Updated dependencies [9e9d277]
+- Updated dependencies [e372d2b]
+  - @cohorly/core@0.7.0
+  - @cohorly/node@0.5.3
+  - @cohorly/react@0.4.5
+
 ## 0.4.4
 
 ### Patch Changes

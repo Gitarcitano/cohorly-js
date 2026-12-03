@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Breadcrumb, CohorlyWebOptions, ExceptionListEntry, TrackedEvent } from "../src/index.js";
 import { cohorly, init, MAX_EXCEPTIONS_PER_FINGERPRINT } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 const API_HOST = "https://ingest.example.com";
 
@@ -51,6 +52,7 @@ describe("automatic exception capture", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     fetchMock = vi.fn(async (input: unknown) => {
       const url = urlOf(input);
       if (url.includes("/offline")) throw new TypeError("Failed to fetch");

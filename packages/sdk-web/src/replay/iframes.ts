@@ -5,9 +5,22 @@
  * - `attach()` (before rrweb's record()) installs a capturing `message`
  *   listener that stops every rrweb message (`data.type === "rrweb"`) from an
  *   unlisted origin, from a window that is not the contentWindow of an
- *   <iframe> of this document, or from a blocked <iframe>, before rrweb's own
- *   listener sees it. Other rrweb-shaped messages are never touched. It also
- *   answers a child's `ready` and listens for iframe loads.
+ *   <iframe> of this document (open shadow roots included), or from a blocked
+ *   <iframe>, before rrweb's own listener sees it. Other rrweb-shaped messages
+ *   are never touched. It also answers a child's `ready` and listens for
+ *   iframe loads (not those inside a shadow root: `load` is not composed, so
+ *   such a frame is asked again only by its own `ready`).
+ * - When the <iframe> that sent a message it lets through is inside the
+ *   parent's mask selector (decided on each message, across shadow roots), it
+ *   masks the child's event in place, `event.data.event`, before rrweb reads
+ *   it (mask-attributes.ts `relayedFrameMasker`). rrweb 2.2.2's IframeManager
+ *   reads `message.data.event` of the same MessageEvent in its own listener,
+ *   and a MessageEvent's `data` is deserialized once and is the same object
+ *   for every listener of the dispatch. So the mask covers exactly that
+ *   frame's event, never one the parent's rrweb emits in the same dispatch
+ *   (its `wrappedEmit` may first flush the parent's own mutation buffers).
+ *   A frame outside every mask goes on byte for byte as its SDK sent it: the
+ *   attribute plugin leaves the nodes its mirror does not know alone.
  * - `started()` (after record()) puts the listener that ends a child's
  *   dispatch behind rrweb's, and asks the iframes for a snapshot.
  * - `snapshot()` asks every <iframe> that is not blocked for a full snapshot,
@@ -34,6 +47,7 @@
  * iframes keep relaying, and an interaction inside one wakes the session
  * (`onChildEvent`).
  */
+import { insideSelector, relayedFrameMasker } from "./mask-attributes.js";
 import { isRelayMessage, type RelayOp, relayMessage } from "./relay.js";
 
 /** rrweb's default `blockClass`: an element under it is never recorded. */
@@ -72,7 +86,11 @@ export interface IframeBridgeOptions {
   origins: readonly string[] | undefined;
   /** The parent's effective rrweb `blockSelector`: an <iframe> it blocks is never asked or heard. */
   blockSelector: string;
-  /** Every rrweb event a child relayed and the filter let through (before rrweb sees it). */
+  /** The parent's effective mask selector (replay.ts `maskSelectorOf`): a frame inside it is masked here. */
+  maskSelector: string;
+  /** The parent's `sessionReplay.maskAttributes`, for a masked frame's attributes. */
+  maskAttributes?: unknown;
+  /** Every rrweb event a child relayed and the filter let through (before rrweb sees it, after the mask). */
   onChildEvent?: (event: unknown) => void;
 }
 
@@ -90,13 +108,24 @@ export interface IframeBridge {
   fromChild(): boolean;
 }
 
+/** Every <iframe> of the document, those inside open shadow roots (at any depth) included. */
 function documentIframes(): HTMLIFrameElement[] {
-  return Array.from(document.getElementsByTagName("iframe"));
+  const out = Array.from(document.getElementsByTagName("iframe"));
+  const visit = (root: Document | ShadowRoot) => {
+    for (const el of Array.from(root.querySelectorAll("*"))) {
+      const shadow = el.shadowRoot;
+      if (!shadow) continue;
+      out.push(...Array.from(shadow.querySelectorAll("iframe")));
+      visit(shadow);
+    }
+  };
+  visit(document);
+  return out;
 }
 
 /** Null (nothing installed, rrweb gets no iframe flag) without origins, or outside the top frame. */
 export function iframeBridge(options: IframeBridgeOptions): IframeBridge | null {
-  const { origins, blockSelector } = options;
+  const { origins, blockSelector, maskSelector } = options;
   if (!origins || origins.length === 0) return null;
   if (typeof window === "undefined" || typeof document === "undefined") return null;
   // In a child frame rrweb's flag would forward events to the parent instead of emitting them.
@@ -110,10 +139,15 @@ export function iframeBridge(options: IframeBridgeOptions): IframeBridge | null 
   let childDispatch = false;
   let childDispatchTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** rrweb records an <iframe> it blocks as a placeholder, but still listens to it: never ask or hear one. */
+  const maskFrameEvent = relayedFrameMasker({ maskSelector, maskAttributes: options.maskAttributes });
+
+  /**
+   * rrweb records an <iframe> it blocks as a placeholder, but still listens to
+   * it: never ask or hear one. A blocked shadow host hides its shadow root.
+   */
   const blocked = (frame: HTMLIFrameElement): boolean => {
     try {
-      return frame.closest(RRWEB_BLOCK_CLASS) !== null || frame.closest(blockSelector) !== null;
+      return insideSelector(frame, RRWEB_BLOCK_CLASS) || insideSelector(frame, blockSelector);
     } catch {
       return true; // an invalid selector: fail closed
     }
@@ -121,10 +155,18 @@ export function iframeBridge(options: IframeBridgeOptions): IframeBridge | null 
 
   const recordedIframes = () => documentIframes().filter((frame) => !blocked(frame));
 
+  /** Last <iframe> found per window: a message per mouse move must not walk every shadow root. */
+  const frameByWindow = new WeakMap<object, HTMLIFrameElement>();
+
   /** The <iframe> of this document whose window sent the message, or null. */
   const frameOf = (source: MessageEventSource | null): HTMLIFrameElement | null => {
     if (source === null) return null;
-    return documentIframes().find((frame) => frame.contentWindow === source) ?? null;
+    const known = frameByWindow.get(source);
+    if (known?.isConnected && known.contentWindow === source) return known;
+    const found = documentIframes().find((frame) => frame.contentWindow === source) ?? null;
+    if (found) frameByWindow.set(source, found);
+    else frameByWindow.delete(source);
+    return found;
   };
 
   const post = (op: RelayOp, frames: HTMLIFrameElement[], targets: readonly string[] = origins) => {
@@ -162,6 +204,13 @@ export function iframeBridge(options: IframeBridgeOptions): IframeBridge | null 
     if (data.type !== "rrweb") return;
     const frame = frameOf(event.source);
     if (!frame || blocked(frame) || !origins.includes(event.origin)) {
+      event.stopImmediatePropagation();
+      return;
+    }
+    try {
+      maskFrameEvent(frame, data.event);
+    } catch {
+      // Half masked is not masked: rrweb never sees it.
       event.stopImmediatePropagation();
       return;
     }

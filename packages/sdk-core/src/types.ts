@@ -240,6 +240,15 @@ export interface CohorlyClientOptions {
   flushIntervalMs?: number;
   batchSize?: number;
   debug?: boolean;
+  /**
+   * The app's hook to rewrite a URL the SDK sends on its own (a failed
+   * request's URL in a breadcrumb), so it can drop ids or tokens in the
+   * path. The core client does not call it: the SDK built on it applies it
+   * where it emits a URL, through `urlSanitizer()`, which sends "" when the
+   * hook throws or returns a non-string (the original URL is never the
+   * fallback).
+   */
+  sanitizeUrl?: (url: string) => string;
   /** Value stamped on every event as $lib. Defaults to "core". */
   lib?: string;
   /**

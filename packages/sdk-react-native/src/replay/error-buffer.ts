@@ -6,7 +6,9 @@
  * (else the oldest segment inside the last 60 s) up to the error. At most
  * 10 MB (UTF-8) of serialized events are kept, checked on every event:
  * whole oldest segments go first, and a segment over the bound on its own is
- * discarded (a checkout starts the next one). The
+ * discarded (a checkout starts the next one). A snapshot too large to ever
+ * send can be dropped as it arrives ({@link ErrorBuffer.dropSnapshot}), with
+ * the segment it opened and its events up to the next Meta. The
  * recorder takes a checkout every 30 s when something was recorded since
  * the previous one, so a send can always start at a snapshot.
  */
@@ -53,6 +55,12 @@ export type Cut =
   | { kind: "need-snapshot" }
   | { kind: "events"; events: BufferedEvent[] };
 
+/** The `height` of a `keyboard` event, 0 when it closes. */
+function keyboardHeight(event: unknown): number {
+  const payload = (event as { data?: { payload?: { open?: unknown; height?: unknown } } }).data?.payload;
+  return payload?.open === true && Number.isFinite(payload.height) ? (payload.height as number) : 0;
+}
+
 function lastIndex<T>(list: T[], test: (item: T) => boolean): number {
   for (let i = list.length - 1; i >= 0; i -= 1) if (test(list[i])) return i;
   return -1;
@@ -67,6 +75,13 @@ export class ErrorBuffer {
   private dirtySinceSend = true;
   /** The `data` of the last FullSnapshot: a different one is a new screen, worth sending again. */
   private lastFullData: string | null = null;
+  /** A snapshot was dropped: every event until the next Meta belongs to it and is ignored. */
+  private discarding = false;
+  /** The keyboard height (0 closed) the last FullSnapshot came with: a snapshot that differs only by its keyboard is a new screen too. */
+  private snapshotKeyboard = 0;
+  /** The keyboard of the snapshot before the last one, while the last one's is not known yet; null: nothing to compare with. */
+  private keyboardToCompare: number | null = null;
+  private awaitingSnapshotKeyboard = false;
 
   constructor(private readonly now: () => number) {}
 
@@ -78,14 +93,47 @@ export class ErrorBuffer {
     return this.segments.length > 0;
   }
 
+  /** The newest buffered event (the Meta of a segment that has nothing else yet, say). */
+  newest(): BufferedEvent | undefined {
+    const current = this.segments[this.segments.length - 1];
+    return current?.events[current.events.length - 1];
+  }
+
+  /**
+   * A FullSnapshot that is about to arrive will never fit a send: drops it
+   * and every event until the next Meta. The segment its Meta opened goes too
+   * when it holds nothing else; older segments stay for the window.
+   */
+  dropSnapshot(): void {
+    const current = this.segments[this.segments.length - 1];
+    if (current && current.events.length === 1 && current.events[0].type === META) {
+      this.segments.pop();
+      this.bytes -= current.bytes;
+    }
+    this.resolveSnapshotKeyboard(0);
+    this.discarding = true;
+    // A new screen, even one not kept: the next exception must still look for a snapshot.
+    this.dirtySinceSend = true;
+  }
+
+  /** The events of the last cut were not sent after all: the next exception looks again. */
+  unsent(): void {
+    this.dirtySinceSend = true;
+  }
+
   /**
    * Adds one event. True when a single segment went over the bound: it was
    * discarded, and a checkout is needed before anything is buffered again.
    */
   push(event: { type?: unknown; timestamp?: unknown }, json: string): boolean {
     const timestamp = typeof event.timestamp === "number" ? event.timestamp : this.now();
+    if (this.discarding) {
+      if (event.type !== META) return false;
+      this.discarding = false;
+    }
     const bytes = utf8Length(json);
     if (event.type === META) {
+      this.resolveSnapshotKeyboard(0);
       this.segments.push({
         start: timestamp,
         events: [{ json, type: META }],
@@ -102,16 +150,6 @@ export class ErrorBuffer {
     }
     const current = this.segments[this.segments.length - 1];
     if (!current) return false; // no snapshot yet: unusable on its own
-    if (event.type === FULL_SNAPSHOT) {
-      const data = JSON.stringify((event as { data?: unknown }).data ?? null);
-      // A checkout of the same screen is state; a changed screen is news.
-      if (this.lastFullData !== null && data !== this.lastFullData) this.dirtySinceSend = true;
-      this.lastFullData = data;
-    }
-    current.events.push({ json, type: event.type });
-    current.bytes += bytes;
-    this.bytes += bytes;
-    const state = typeof event.type === "number" && STATE_TYPES.has(event.type);
     // The open keyboard the recorder sends again with every full snapshot is that
     // screen's state: an idle screen with the keyboard open must not look busy.
     const snapshotKeyboard =
@@ -120,6 +158,23 @@ export class ErrorBuffer {
       current.fullAt !== null &&
       current.fullAt === timestamp &&
       (event as { data?: { tag?: unknown } }).data?.tag === KEYBOARD_TAG;
+    // A snapshot with no keyboard event right after it has the keyboard closed.
+    if (!snapshotKeyboard) this.resolveSnapshotKeyboard(0);
+    if (event.type === FULL_SNAPSHOT && current.firstActivity === null) {
+      const data = JSON.stringify((event as { data?: unknown }).data ?? null);
+      // A checkout of the same screen is state; a changed screen is news.
+      if (this.lastFullData !== null && data !== this.lastFullData) this.dirtySinceSend = true;
+      this.keyboardToCompare = this.lastFullData === null ? null : this.snapshotKeyboard;
+      this.awaitingSnapshotKeyboard = true;
+      this.lastFullData = data;
+    } else if (snapshotKeyboard) {
+      // ...but a different keyboard than the last snapshot's is news.
+      this.resolveSnapshotKeyboard(keyboardHeight(event));
+    }
+    current.events.push({ json, type: event.type });
+    current.bytes += bytes;
+    this.bytes += bytes;
+    const state = typeof event.type === "number" && STATE_TYPES.has(event.type);
     if (event.type === FULL_SNAPSHOT && current.firstActivity === null) current.fullAt = timestamp;
     else if (!snapshotKeyboard) current.fullAt = null;
     if ((state && current.firstActivity === null) || snapshotKeyboard) {
@@ -139,6 +194,7 @@ export class ErrorBuffer {
    * sent stamped at the cutoff. Empties the buffer when it returns events.
    */
   cut(at: number = this.now()): Cut {
+    this.resolveSnapshotKeyboard(0);
     if (!this.dirtySinceSend) return { kind: "nothing" };
     const cutoff = at - ERROR_WINDOW_MS;
     const target = at - ERROR_MIN_WINDOW_MS;
@@ -172,10 +228,23 @@ export class ErrorBuffer {
 
   clear(): void {
     this.lastFullData = null;
+    this.snapshotKeyboard = 0;
+    this.keyboardToCompare = null;
+    this.awaitingSnapshotKeyboard = false;
+    this.discarding = false;
     this.segments = [];
     this.bytes = 0;
     this.dirtySinceCheckout = false;
     this.dirtySinceSend = true;
+  }
+
+  /** The last snapshot's keyboard is known: `height` (0 closed). */
+  private resolveSnapshotKeyboard(height: number): void {
+    if (!this.awaitingSnapshotKeyboard) return;
+    this.awaitingSnapshotKeyboard = false;
+    if (this.keyboardToCompare !== null && this.keyboardToCompare !== height) this.dirtySinceSend = true;
+    this.keyboardToCompare = null;
+    this.snapshotKeyboard = height;
   }
 
   /** Whole oldest segments go first; true when the last one alone was over the bound and went too. */
@@ -186,6 +255,7 @@ export class ErrorBuffer {
     }
     if (this.bytes <= ERROR_BUFFER_MAX_BYTES) return false;
     // Unusable without its tail, and nothing older may take its events.
+    this.resolveSnapshotKeyboard(0);
     this.segments = [];
     this.bytes = 0;
     return true;

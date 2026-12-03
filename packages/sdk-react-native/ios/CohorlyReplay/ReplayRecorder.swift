@@ -134,6 +134,12 @@ typealias ReplayBackgroundTaskStarter = (_ name: String) -> () -> Void
 ///   worker drops one of an older generation, and the queue admits events
 ///   only under the lock that guards the generation, so nothing read before
 ///   an opt-out reaches the queue after it.
+/// - **Keyboard** (VEL-2228): every capture, wireframe or screenshot,
+///   reads the keyboard on the main thread (`ReplayKeyboardSource`, height
+///   in points); `ReplayKeyboardTracker` turns a change into `keyboard`
+///   custom events after the capture's snapshot events, and sends an open
+///   keyboard again after every full snapshot. Its observers live only
+///   while the triggers do (start to stop or pause).
 /// - **Threads**: the view walk on the main thread (the source); the diff,
 ///   events, JSON and enqueue on `worker`, a serial queue. Nothing on the
 ///   main thread waits for the disk.
@@ -143,6 +149,7 @@ final class ReplayRecorder: @unchecked Sendable {
     private weak var host: ReplayRecorderHost?
     private let source: ReplaySnapshotSource
     private let touchSource: ReplayTouchSource?
+    private let keyboard: ReplayKeyboardSource?
     private let worker: DispatchQueue
     private let backoff: ReplayCaptureBackoff
     private let monotonicNow: () -> TimeInterval
@@ -179,10 +186,12 @@ final class ReplayRecorder: @unchecked Sendable {
     ///   - schedule: main-thread delayed runs of the throttle.
     ///   - sinks: the sink of each mode (asked once per mode, here).
     ///   - beginBackgroundTask: covers the flush on the way to the background.
+    ///   - keyboard: read with every capture; nil records no keyboard.
     init(
         host: ReplayRecorderHost,
         source: ReplaySnapshotSource,
         touchSource: ReplayTouchSource?,
+        keyboard: ReplayKeyboardSource? = ReplayRecorder.systemKeyboard(),
         observesRunLoop: Bool = true,
         worker: DispatchQueue = DispatchQueue(label: "com.cohorly.replay.recorder"),
         monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -195,6 +204,7 @@ final class ReplayRecorder: @unchecked Sendable {
         self.host = host
         self.source = source
         self.touchSource = touchSource
+        self.keyboard = keyboard
         self.observesRunLoop = observesRunLoop
         self.worker = worker
         self.monotonicNow = monotonicNow
@@ -233,10 +243,13 @@ final class ReplayRecorder: @unchecked Sendable {
         #endif
     }
 
-    private var isStopped: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopped
+    /// UIKit's keyboard notifications on iOS; none elsewhere.
+    static func systemKeyboard() -> ReplayKeyboardSource? {
+        #if os(iOS)
+        return ReplayKeyboardObserver.system()
+        #else
+        return nil
+        #endif
     }
 
     /// True while `generation` is the live one and the recorder runs.
@@ -413,6 +426,7 @@ final class ReplayRecorder: @unchecked Sendable {
             return
         }
         guard let frame = source.captureFrame() else { return }
+        let keyboardState = keyboard?.current() ?? .closed
         recordedWindowKey = frame.windowKey
         lock.lock()
         needsFull = false
@@ -420,7 +434,8 @@ final class ReplayRecorder: @unchecked Sendable {
         let capture = ReplayScreenCapture(
             sessionId: state.sessionId, distinctId: state.distinctId, timestamp: host.nowMs,
             width: frame.width, height: frame.height, href: frame.href, windowKey: frame.windowKey,
-            wireframes: frame.wireframes, forceFull: force, mode: state.mode, generation: generation)
+            wireframes: frame.wireframes, forceFull: force, mode: state.mode, generation: generation,
+            keyboard: keyboardState)
         worker.async { [weak self] in
             // Admitted before a background is still recorded; one from
             // before an opt-out, pause or stop is not.
@@ -516,7 +531,10 @@ final class ReplayRecorder: @unchecked Sendable {
             touchSource?.stop()
         }
         onMain { recorder in
-            if active, !recorder.isStopped {
+            // The state now, not `active`: a later setPaused/stop on the main
+            // thread may have run before this block queued from another thread.
+            if recorder.triggersActive {
+                recorder.keyboard?.start { [weak recorder] in recorder?.keyboardDidChange() }
                 if recorder.observesRunLoop {
                     if recorder.runLoopObserver == nil {
                         recorder.runLoopObserver = ReplayRunLoopObserver { [weak recorder] in
@@ -526,10 +544,25 @@ final class ReplayRecorder: @unchecked Sendable {
                     recorder.runLoopObserver?.start()
                 }
             } else {
+                recorder.keyboard?.stop()
                 recorder.runLoopObserver?.stop()
                 recorder.throttle.cancel()
             }
         }
+    }
+
+    private var triggersActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return started && !stopped && !paused
+    }
+
+    /// A keyboard notification: the keyboard window is not recorded, so its
+    /// change may leave the recorded window's structure as it was; the
+    /// backoff must not hold that capture back.
+    private func keyboardDidChange() {
+        backoff.wake()
+        requestCapture(full: false)
     }
 
     private func onMain(_ body: @escaping (ReplayRecorder) -> Void) {

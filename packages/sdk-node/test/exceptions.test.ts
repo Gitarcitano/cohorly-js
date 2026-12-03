@@ -222,7 +222,7 @@ describe("values that cannot be serialized", () => {
       tags: { origin: "http" },
     });
     expect(await client.flushWithTimeout()).toBe(true);
-    const sentBodies = bodies.map((b) => JSON.parse(b) as SentEvent[]).flat();
+    const sentBodies = bodies.flatMap((b) => JSON.parse(b) as SentEvent[]);
     const exception = sentBodies.find((e) => e.event === "$exception");
     expect(typeof exception?.properties.req).toBe("string");
     expect(typeof exception?.properties.big).toBe("string");

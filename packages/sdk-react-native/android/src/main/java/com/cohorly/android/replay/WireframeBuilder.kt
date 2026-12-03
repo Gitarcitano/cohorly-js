@@ -16,7 +16,6 @@ package com.cohorly.android.replay
 import android.annotation.TargetApi
 import android.content.res.Resources
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
@@ -56,6 +55,7 @@ import android.widget.RadioGroup
 import android.widget.RatingBar
 import android.widget.Spinner
 import android.widget.TextView
+import com.cohorly.android.replay.internal.drawInto
 import com.cohorly.android.replay.rr.RRStyle
 import com.cohorly.android.replay.rr.RRWireframe
 import java.io.ByteArrayOutputStream
@@ -544,17 +544,18 @@ internal class WireframeBuilder(
         var bitmap: Bitmap? = null
         return try {
             bitmap = Bitmap.createBitmap(SAMPLE_SIDE, SAMPLE_SIDE, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
             val bounds = copyBounds()
             if (bounds.isEmpty) bounds.set(0, 0, widthPx, heightPx)
-            canvas.scale(SAMPLE_SIDE / bounds.width().toFloat(), SAMPLE_SIDE / bounds.height().toFloat())
-            canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
-            val previous = copyBounds()
-            setBounds(bounds)
-            try {
-                draw(canvas)
-            } finally {
-                setBounds(previous)
+            bitmap.drawInto { canvas ->
+                canvas.scale(SAMPLE_SIDE / bounds.width().toFloat(), SAMPLE_SIDE / bounds.height().toFloat())
+                canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+                val previous = copyBounds()
+                setBounds(bounds)
+                try {
+                    draw(canvas)
+                } finally {
+                    setBounds(previous)
+                }
             }
             bitmap.getPixel(SAMPLE_SIDE / 2, SAMPLE_SIDE / 2).takeIf { Color.alpha(it) == 255 }?.toRGBColor()
         } catch (_: Throwable) {
@@ -646,12 +647,15 @@ internal class WireframeBuilder(
                 Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true)
             } else {
                 val copy = constantState?.newDrawable() ?: return null
+                // Assigned before drawing: the finally recycles it when the draw throws.
                 Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).also { out ->
-                    val canvas = Canvas(out)
-                    // JPEG has no alpha: transparent areas would turn black.
-                    canvas.drawColor(Color.WHITE)
-                    copy.setBounds(0, 0, targetWidth, targetHeight)
-                    copy.draw(canvas)
+                    bitmap = out
+                    out.drawInto { canvas ->
+                        // JPEG has no alpha: transparent areas would turn black.
+                        canvas.drawColor(Color.WHITE)
+                        copy.setBounds(0, 0, targetWidth, targetHeight)
+                        copy.draw(canvas)
+                    }
                 }
             }
             val bytes = ByteArrayOutputStream()

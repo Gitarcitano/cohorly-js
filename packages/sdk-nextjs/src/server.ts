@@ -49,6 +49,157 @@ export interface CohorlyProxyOptions {
    * SDK's `init`.
    */
   token?: string;
+  /**
+   * Opt-in first-party `HttpOnly` device cookie, so Safari's ITP (which caps
+   * script-written storage at 7 days) cannot cut the device id. Off by
+   * default: no `Set-Cookie` is ever sent and `/device` routes answer 404.
+   * When on, `/track` sets the cookie from the first valid `$device_id`,
+   * anonymous events and `/alias` reuse the cookie's id when the browser
+   * lost its storage, `GET /device` reads it and `POST /device/reset`
+   * rotates or clears it (`syncDeviceCookie` in `@cohorly/web`). The
+   * incoming `Cookie` header is never forwarded upstream.
+   */
+  deviceCookie?: boolean | CohorlyDeviceCookieOptions;
+}
+
+export interface CohorlyDeviceCookieOptions {
+  /** Cookie name. Default `"cohorly_device_id"`. */
+  name?: string;
+  /** Lifetime in seconds. Default 31536000 (365 days). */
+  maxAgeSeconds?: number;
+  /** `Domain` attribute, e.g. `".example.com"`. Default host-only. */
+  domain?: string;
+  /** Default `"/"`. */
+  path?: string;
+  /** Default `"lax"`. */
+  sameSite?: "lax" | "strict" | "none";
+  /** Default: set when the request is https. `sameSite: "none"` always sets it. */
+  secure?: boolean;
+}
+
+/** Shape accepted for a device id going into the cookie (and from `/device/reset`). */
+export const DEVICE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+export const DEFAULT_DEVICE_COOKIE_NAME = "cohorly_device_id";
+const DEFAULT_DEVICE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60;
+/** RFC 6265 cookie-name token. */
+const COOKIE_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+/** A domain or path attribute value with no separator, whitespace or control character. */
+function isValidCookieAttr(value: string): boolean {
+  if (value.length < 1 || value.length > 255 || /[;,\s]/.test(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+interface ResolvedDeviceCookie {
+  name: string;
+  maxAgeSeconds: number;
+  domain?: string;
+  path: string;
+  sameSite: "lax" | "strict" | "none";
+  secure?: boolean;
+}
+
+function resolveDeviceCookie(
+  option: CohorlyProxyOptions["deviceCookie"],
+): ResolvedDeviceCookie | null {
+  if (!option) return null;
+  const o = option === true ? {} : option;
+  const name = o.name ?? DEFAULT_DEVICE_COOKIE_NAME;
+  if (!COOKIE_NAME_PATTERN.test(name)) {
+    throw new Error(`[cohorly] invalid deviceCookie.name: ${JSON.stringify(name)}`);
+  }
+  if (o.domain !== undefined && !isValidCookieAttr(o.domain)) {
+    throw new Error("[cohorly] invalid deviceCookie.domain");
+  }
+  const path = o.path ?? "/";
+  if (!isValidCookieAttr(path) || !path.startsWith("/")) {
+    throw new Error("[cohorly] invalid deviceCookie.path");
+  }
+  const maxAge = o.maxAgeSeconds ?? DEFAULT_DEVICE_COOKIE_MAX_AGE;
+  if (!Number.isInteger(maxAge) || maxAge < 0) {
+    throw new Error("[cohorly] invalid deviceCookie.maxAgeSeconds");
+  }
+  const sameSite = o.sameSite ?? "lax";
+  if (sameSite !== "lax" && sameSite !== "strict" && sameSite !== "none") {
+    throw new Error("[cohorly] invalid deviceCookie.sameSite");
+  }
+  return { name, maxAgeSeconds: maxAge, domain: o.domain, path, sameSite, secure: o.secure };
+}
+
+const SAME_SITE_LABEL = { lax: "Lax", strict: "Strict", none: "None" } as const;
+
+function serializeDeviceCookie(
+  cookie: ResolvedDeviceCookie,
+  value: string,
+  request: Request,
+  maxAge = cookie.maxAgeSeconds,
+): string {
+  const https = (() => {
+    try {
+      return new URL(request.url).protocol === "https:";
+    } catch {
+      return false;
+    }
+  })();
+  const secure = cookie.sameSite === "none" || (cookie.secure ?? https);
+  const parts = [
+    `${cookie.name}=${value}`,
+    `Path=${cookie.path}`,
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    `SameSite=${SAME_SITE_LABEL[cookie.sameSite]}`,
+  ];
+  if (cookie.domain) parts.push(`Domain=${cookie.domain}`);
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+/** Anything with a `get(name)` like Next's `cookies()` store. */
+export interface CookieStoreLike {
+  get(name: string): { value?: string } | string | undefined | null;
+}
+
+function cookieFromHeader(header: string | null, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    let value = part.slice(eq + 1).trim();
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      return undefined;
+    }
+    return value;
+  }
+  return undefined;
+}
+
+/**
+ * Reads the proxy's device cookie (`deviceCookie`) on the server, e.g. to
+ * pass it to the client as `initialDeviceId`. Takes a `Request`, its
+ * `Headers`, or a cookie store (`await cookies()` in Next.js). Returns null
+ * when absent or not a valid device id.
+ */
+export function readCohorlyDeviceId(
+  input: Request | Headers | CookieStoreLike,
+  options: { name?: string } = {},
+): string | null {
+  const name = options.name ?? DEFAULT_DEVICE_COOKIE_NAME;
+  let value: string | undefined;
+  if (typeof Request !== "undefined" && input instanceof Request) {
+    value = cookieFromHeader(input.headers.get("cookie"), name);
+  } else if (typeof Headers !== "undefined" && input instanceof Headers) {
+    value = cookieFromHeader(input.get("cookie"), name);
+  } else {
+    const entry = (input as CookieStoreLike).get(name);
+    value = typeof entry === "string" ? entry : (entry?.value ?? undefined);
+  }
+  return value !== undefined && DEVICE_ID_PATTERN.test(value) ? value : null;
 }
 
 interface RouteContext {
@@ -57,6 +208,8 @@ interface RouteContext {
 
 export interface CohorlyProxyHandlers {
   POST(request: Request, context?: RouteContext): Promise<Response>;
+  /** Only `GET /device` (with `deviceCookie`); everything else 404. */
+  GET(request: Request, context?: RouteContext): Promise<Response>;
 }
 
 const DEFAULT_API_HOST = "https://cohorly-service.velloalabs.com";
@@ -66,27 +219,77 @@ export function createCohorlyProxy(options: CohorlyProxyOptions = {}): CohorlyPr
   const allowed = new Set(
     options.allowedPaths ?? ["track", "engage", "alias", "flags/evaluate", "replay"],
   );
+  const deviceCookie = resolveDeviceCookie(options.deviceCookie);
+
+  async function segmentsOf(request: Request, context?: RouteContext): Promise<string[]> {
+    const resolvedParams = context?.params ? await context.params : undefined;
+    return resolvedParams?.path ?? segmentsFromUrl(request.url);
+  }
+
+  async function GET(request: Request, context?: RouteContext): Promise<Response> {
+    const segments = await segmentsOf(request, context);
+    if (!deviceCookie || segments[segments.length - 1] !== "device") return notFound();
+    const id = readCohorlyDeviceId(request, { name: deviceCookie.name });
+    return json(200, { device_id: id }, { "cache-control": "no-store" });
+  }
+
+  async function deviceReset(request: Request, cookie: ResolvedDeviceCookie): Promise<Response> {
+    // Only the page's own script may rotate the cookie.
+    if (request.headers.get("sec-fetch-site") === "cross-site") {
+      return json(403, { error: "cross-site device reset refused" });
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(await request.text());
+    } catch {
+      return json(400, { error: "invalid body" });
+    }
+    const b = (body ?? {}) as { device_id?: unknown; clear?: unknown };
+    if (b.clear === true) {
+      return json(200, { device_id: null }, {
+        "cache-control": "no-store",
+        "set-cookie": serializeDeviceCookie(cookie, "", request, 0),
+      });
+    }
+    if (typeof b.device_id !== "string" || !DEVICE_ID_PATTERN.test(b.device_id)) {
+      return json(400, { error: "invalid device_id" });
+    }
+    return json(200, { device_id: b.device_id }, {
+      "cache-control": "no-store",
+      "set-cookie": serializeDeviceCookie(cookie, b.device_id, request),
+    });
+  }
 
   async function POST(request: Request, context?: RouteContext): Promise<Response> {
-    const resolvedParams = context?.params ? await context.params : undefined;
-    const segments = resolvedParams?.path ?? segmentsFromUrl(request.url);
+    const segments = await segmentsOf(request, context);
+    const tail2 = segments.slice(-2).join("/");
+    if (tail2 === "device/reset") {
+      return deviceCookie ? deviceReset(request, deviceCookie) : notFound();
+    }
     // Prefer the longest trailing match, so a two-segment upstream path like
     // `flags/evaluate` wins over the bare last segment (`evaluate`).
     const target = resolveTarget(segments, allowed);
 
-    if (!target) {
-      return new Response(JSON.stringify({ error: "unknown cohorly proxy path" }), {
-        status: 404,
-        headers: { "content-type": "application/json" },
-      });
-    }
+    if (!target) return notFound();
+
+    const cookieId = deviceCookie
+      ? readCohorlyDeviceId(request, { name: deviceCookie.name })
+      : null;
+    let setCookieFrom: string | null = null;
 
     let upstream: Response;
     try {
-      upstream =
-        target === "replay"
-          ? await forwardReplay(request, `${apiHost}/${target}`, options.token)
-          : await forwardJson(request, `${apiHost}/${target}`, target, options.token);
+      if (target === "replay") {
+        upstream = await forwardReplay(request, `${apiHost}/${target}`, options.token);
+      } else {
+        let body = await request.text();
+        if (deviceCookie && (target === "track" || target === "alias")) {
+          const rewritten = reconcileDeviceBody(body, target, cookieId);
+          body = rewritten.body;
+          setCookieFrom = target === "track" ? rewritten.deviceId : null;
+        }
+        upstream = await forwardJson(body, `${apiHost}/${target}`, target, options.token);
+      }
     } catch {
       return new Response(JSON.stringify({ error: "cohorly upstream unreachable" }), {
         status: 502,
@@ -101,19 +304,113 @@ export function createCohorlyProxy(options: CohorlyProxyOptions = {}): CohorlyPr
     // The SDK honors Retry-After on 429/5xx (replay quota, rate limits).
     const retryAfter = upstream.headers.get("retry-after");
     if (retryAfter !== null) headers["retry-after"] = retryAfter;
+    // Only attach Set-Cookie when the browser did not already present a valid
+    // device cookie and upstream accepted. Skipping it when `cookieId` was set
+    // prevents a slow pre-reset /track response from restoring an old id after
+    // /device/reset rotated or cleared the cookie.
+    if (
+      deviceCookie &&
+      cookieId === null &&
+      setCookieFrom !== null &&
+      upstream.status >= 200 &&
+      upstream.status < 300
+    ) {
+      headers["set-cookie"] = serializeDeviceCookie(deviceCookie, setCookieFrom, request);
+    }
     return new Response(text, { status: upstream.status, headers });
   }
 
-  return { POST };
+  return { GET, POST };
+}
+
+function json(status: number, body: unknown, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...extra },
+  });
+}
+
+function notFound(): Response {
+  return json(404, { error: "unknown cohorly proxy path" });
+}
+
+/**
+ * With `deviceCookie`: when the browser carries the cookie's device id `D`,
+ * anonymous `/track` events (no `$user_id`, non-empty `distinct_id` equal to
+ * non-empty `$device_id` - positive evidence of an SDK-minted anonymous event,
+ * never a legacy/server event lacking `$device_id`) are moved to
+ * `distinct_id = $device_id = D`, and identified ones only get `$device_id = D`
+ * (their `distinct_id` and `$user_id` are never touched). An `/alias` with
+ * valid `DEVICE_ID_PATTERN` `alias` and non-empty string `distinct_id` where
+ * `alias !== distinct_id` gets `alias = D`. Returns the device id to set the
+ * cookie to when the incoming request had none, else null. A body that does
+ * not parse is relayed unchanged.
+ */
+function reconcileDeviceBody(
+  rawBody: string,
+  target: "track" | "alias",
+  cookieId: string | null,
+): { body: string; deviceId: string | null } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return { body: rawBody, deviceId: null };
+  }
+  if (target === "alias") {
+    if (!cookieId || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { body: rawBody, deviceId: null };
+    }
+    const alias = parsed as Record<string, unknown>;
+    if (
+      typeof alias.alias !== "string" ||
+      typeof alias.distinct_id !== "string" ||
+      !DEVICE_ID_PATTERN.test(alias.alias) ||
+      alias.distinct_id.length === 0 ||
+      alias.alias === alias.distinct_id ||
+      alias.alias === cookieId
+    ) {
+      return { body: rawBody, deviceId: null };
+    }
+    return { body: JSON.stringify({ ...alias, alias: cookieId }), deviceId: null };
+  }
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  let firstValid: string | null = null;
+  let changed = false;
+  const next = items.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const event = item as { properties?: Record<string, unknown> };
+    const props = event.properties;
+    if (!props || typeof props !== "object") return item;
+    const device = props.$device_id;
+    if (firstValid === null && typeof device === "string" && DEVICE_ID_PATTERN.test(device)) {
+      firstValid = device;
+    }
+    if (!cookieId) return item;
+    if (typeof props.distinct_id !== "string" || props.distinct_id.length === 0) return item;
+    const identified = typeof props.$user_id === "string" && props.$user_id.length > 0;
+    if (identified) {
+      if (device === cookieId) return item;
+      changed = true;
+      return { ...event, properties: { ...props, $device_id: cookieId } };
+    }
+    const anonymous = typeof device === "string" && device.length > 0 && props.distinct_id === device;
+    if (!anonymous) return item;
+    if (props.distinct_id === cookieId && device === cookieId) return item;
+    changed = true;
+    return { ...event, properties: { ...props, distinct_id: cookieId, $device_id: cookieId } };
+  });
+  const body = changed ? JSON.stringify(Array.isArray(parsed) ? next : next[0]) : rawBody;
+  return { body, deviceId: cookieId === null ? firstValid : null };
 }
 
 async function forwardJson(
-  request: Request,
+  rawBody: string,
   url: string,
   target: string,
   token: string | undefined,
 ): Promise<Response> {
-  let body = await request.text();
+  let body = rawBody;
   if (token) body = injectToken(body, target, token);
   return fetch(url, {
     method: "POST",

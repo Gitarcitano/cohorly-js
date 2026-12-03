@@ -36,6 +36,20 @@ export interface SessionReplayOptions {
   mode?: SessionReplayMode;
   /** Masks every image in screenshot and wireframe mode. Default true. */
   maskAllImages?: boolean;
+  /**
+   * Records each `fetch` and `XMLHttpRequest` the app's JS makes as a
+   * `$network` event: method, URL without query or fragment (then through
+   * `sanitizeUrl`), status and duration only, never headers or bodies. The
+   * SDK's own requests are left out. Default true. With false, `fetch` and
+   * `XMLHttpRequest` are not wrapped for the replay.
+   */
+  network?: boolean;
+  /**
+   * Records `console.log`, `info`, `warn` and `error` from the app's JS as
+   * `$console` events (scrubbed, at most 500 lines a minute). Default true.
+   * With false, `console` is not wrapped.
+   */
+  console?: boolean;
 }
 
 /** The options a recording runs with, every field decided. */
@@ -46,6 +60,10 @@ export interface ReplaySettings {
   maskAllImages: boolean;
   /** The project's settings are read (`remoteConfig: true` with a project token). */
   remoteConfig: boolean;
+  /** `$network` events from the JS `fetch` and `XMLHttpRequest`. */
+  network: boolean;
+  /** `$console` events from the JS `console`. */
+  console: boolean;
 }
 
 /** What new sessions are decided with: the code's rates with the project's saved fields on top. */
@@ -82,6 +100,8 @@ export function replaySettings(options: SessionReplayOptions | undefined, token?
     mode: options.mode === "wireframe" ? "wireframe" : "screenshot",
     maskAllImages: options.maskAllImages !== false,
     remoteConfig,
+    network: options.network !== false,
+    console: options.console !== false,
   };
 }
 

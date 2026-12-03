@@ -1,3 +1,4 @@
+import { sanitizeUrl } from "./url.js";
 import { VERSION } from "./version.js";
 
 /** Best-effort browser/OS parsing from the user agent string, Mixpanel-style default props. */
@@ -61,7 +62,7 @@ export function getDefaultProperties(): Record<string, unknown> {
   const props: Record<string, unknown> = {
     $browser: browser,
     $os: parseOs(ua),
-    $current_url: window.location?.href,
+    $current_url: typeof window.location?.href === "string" ? sanitizeUrl(window.location.href) : undefined,
     $lib_version: VERSION,
   };
   const browserVersion = parseBrowserVersion(ua, browser);

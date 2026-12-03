@@ -1,5 +1,24 @@
 # @cohorly/react-native
 
+## 1.9.0
+
+### Minor Changes
+
+- 0d934a8: Session replay can be paused and resumed by the app (VEL-2247): `pauseSessionReplay()` stops recording the screen and `resumeSessionReplay()` records again, in the same session and from a full snapshot, while events, errors and breadcrumbs keep flowing. The pause lives in memory only: a new `init()` starts without it.
+- 9e9d277: Session replay records the app's JS network requests and console lines for the player's Network and Console tabs: new `sessionReplay.network` and `sessionReplay.console` options, both on by default. Network entries carry only method, URL (no query or fragment, then `sanitizeUrl`), status and duration; console lines follow the web SDK's scrub and 500-lines-a-minute limit. With `false`, `fetch`, `XMLHttpRequest` and `console` are not wrapped for the replay.
+- e372d2b: New `sanitizeUrl` option rewrites the URL of failed-request breadcrumbs (`captureExceptions`), and a `debug` option that logs SDK warnings.
+
+### Patch Changes
+
+- fbef151: Android session replay in screenshot mode no longer piles up native memory: every canvas the recorder draws with lets go of its bitmap, so a recycled screenshot frees its pixels at once instead of when the garbage collector runs (peak memory +16 MB over no replay instead of +106 MB on the sample app, VEL-2242).
+- 9e21c46: Session replay in error mode on iOS: a snapshot too large to send is captured again smaller as soon as it is recorded, so the first exception of a session already gets a playable recording on heavy screens such as iPad screenshots.
+- c169b42: Session replay: a relaunch that resumes a stored session moves its chunk seq 32 ahead, and a failed storage write no longer lets the stored seq fall further behind, so chunks after a relaunch are not dropped as duplicates.
+- 9c44781: Error-mode replay sends again when a snapshot comes with a different keyboard than the previous one (closed included).
+- e932b4b: Android replay never records an open keyboard of height 0: a keyboard under 1 dp is recorded as closed.
+- Updated dependencies [9e9d277]
+- Updated dependencies [e372d2b]
+  - @cohorly/core@0.7.0
+
 ## 1.8.0
 
 ### Minor Changes

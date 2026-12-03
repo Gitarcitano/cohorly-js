@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getProfileDefaults } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 function setUserAgent(ua: string): void {
   Object.defineProperty(navigator, "userAgent", { value: ua, configurable: true });
@@ -8,6 +9,7 @@ function setUserAgent(ua: string): void {
 describe("getProfileDefaults", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     setUserAgent(
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     );
@@ -15,6 +17,7 @@ describe("getProfileDefaults", () => {
 
   afterEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
   });
 
   it("includes device profile defaults ($os/$browser/$browser_version)", () => {

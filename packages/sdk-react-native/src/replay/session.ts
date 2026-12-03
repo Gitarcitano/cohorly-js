@@ -27,8 +27,17 @@
  * {@link SEQ_WRITE_TIMEOUT_MS}, which the sender retries with backoff
  * (VEL-2215). A write that has not answered within that time no longer holds
  * the next one back; if it lands after a newer one, the current record is
- * written again, so an older record never stays last. A write that fails
- * (storage full or broken) counts as done: the in-memory session goes on.
+ * written again, so an older record never stays last.
+ *
+ * A relaunch that adopts a stored session with seq > 0 moves its seq
+ * {@link SEQ_RELAUNCH_MARGIN} ahead (VEL-2370): a stored seq behind the last
+ * chunk sent (a write that failed or never reached storage) would otherwise
+ * reuse a `(session_id, seq)` the server already holds and drops. A write
+ * that fails (storage full or broken) counts as done only while every seq
+ * handed out stays below the last seq storage really holds plus that
+ * margin, and that seq is above 0 (a stored 0 gets no margin), or while
+ * storage never held a session; else `persisted()` waits (and times out) until a write lands, so the stored
+ * seq never falls more than the margin behind.
  *
  * With the project's settings (`remoteConfig`, VEL-2238) a new session may
  * be born `pending`: it has its id at once and `settle()` decides it later,
@@ -46,6 +55,12 @@ export const SESSION_MAX_MS = 24 * 60 * 60 * 1000;
 const ACTIVITY_WRITE_MS = 5000;
 /** How long `persisted()` waits for storage, and a write holds the next one back. */
 export const SEQ_WRITE_TIMEOUT_MS = 5000;
+/**
+ * How far a relaunch moves the seq of an adopted session (seq > 0), and how
+ * far the seq handed out may run ahead of the stored one. Well under the
+ * server's 2000 chunks per session.
+ */
+export const SEQ_RELAUNCH_MARGIN = 32;
 
 export function replayStorageKey(token: string | undefined): string {
   return `cohorly:replay_session:${token ?? ""}`;
@@ -130,6 +145,9 @@ interface PendingWrite {
   index: number;
   /** The record version it carries. */
   version: number;
+  /** The session id and next seq that record holds. */
+  id: string;
+  seq: number;
   /** Unanswered past the timeout: the next write no longer waits for it. */
   expired: boolean;
   timer: ReturnType<typeof setTimeout>;
@@ -171,6 +189,8 @@ export class ReplaySessionStore {
   private undrawn = true;
   /** Next seq of sessions rotated out in this process whose chunks may still be built. */
   private readonly retired = new Map<string, number>();
+  /** The session id and next seq storage holds for sure (written, or read at load). */
+  private durable: { id: string; seq: number } | null = null;
 
   constructor(private readonly options: SessionStoreOptions) {
     // Placeholder draw: nothing reads it before load() replaces it.
@@ -202,6 +222,9 @@ export class ReplaySessionStore {
     if (stored && !this.rotatedBeforeLoad && !this.expiredAtLaunch(stored, now)) {
       const provisional = this.current;
       const { quotaPausedUntil: _quota, ...session } = stored;
+      this.durable = { id: session.id, seq: session.seq };
+      // The stored seq may be behind the last chunk sent: skip past it (a seq 0 session sent nothing).
+      if (session.seq > 0) session.seq += SEQ_RELAUNCH_MARGIN;
       // The launch is activity in the foreground. Gone to background while
       // the record was read: that transition stands, and no activity since.
       const away = provisional.backgroundAt;
@@ -389,6 +412,7 @@ export class ReplaySessionStore {
   private pumpWrites(): void {
     const json = this.json;
     if (json === null || this.writing()) return;
+    const { id, seq } = this.current;
     if (this.version <= this.issuedVersion && !this.rewrite) return;
     this.rewrite = false;
     this.issuedVersion = this.version;
@@ -396,6 +420,8 @@ export class ReplaySessionStore {
     const pending: PendingWrite = {
       index: this.issued,
       version: this.version,
+      id,
+      seq,
       expired: false,
       timer: setTimeout(() => {
         pending.expired = true;
@@ -410,16 +436,46 @@ export class ReplaySessionStore {
     this.inFlight.add(pending);
     Promise.resolve()
       .then(() => this.options.storage.setItem(this.options.key, json))
-      .catch(() => {
-        // storage full or broken: the in-memory session still works
-      })
-      .then(() => this.answered(pending));
+      .then(
+        () => this.answered(pending, true),
+        () => this.answered(pending, false),
+      );
   }
 
-  private answered(pending: PendingWrite): void {
+  /**
+   * A failed write of `pending` leaves nothing a relaunch could collide
+   * with: storage never held a session (a relaunch starts a new one), or it
+   * holds this session with a seq above 0 and at most the margin behind (a
+   * stored 0 gets no margin at relaunch). Storage holding another session
+   * (rotated out) qualifies while the seqs taken for it since meet the same
+   * rule.
+   */
+  private withinMargin(pending: PendingWrite): boolean {
+    const stored = this.durable;
+    if (stored === null) return true;
+    if (stored.id !== pending.id) {
+      // Storage holds a session rotated out: only its own chunks taken since could collide.
+      const next = this.retired.get(stored.id) ?? stored.seq;
+      return next === stored.seq || (stored.seq > 0 && next - stored.seq <= SEQ_RELAUNCH_MARGIN);
+    }
+    if (pending.seq === stored.seq) return true;
+    return stored.seq > 0 && pending.seq - stored.seq <= SEQ_RELAUNCH_MARGIN;
+  }
+
+  private answered(pending: PendingWrite, ok: boolean): void {
     clearTimeout(pending.timer);
     this.inFlight.delete(pending);
+    if (!ok) {
+      // Storage full or broken: storage still holds what it held. Counts as
+      // done (the in-memory session goes on) only within the margin; else
+      // the waiters time out and the sender's retry writes again.
+      if (pending.index > this.landed && this.withinMargin(pending)) this.confirmed = Math.max(this.confirmed, pending.version);
+      this.pumpWrites();
+      this.resolveWaiters();
+      return;
+    }
     if (pending.index < this.landed) {
+      this.durable = { id: pending.id, seq: pending.seq };
       // Landed after a newer record (it had timed out): storage holds this older one now.
       this.confirmed = Math.min(this.confirmed, pending.version);
       this.rewrite = true;
@@ -427,9 +483,14 @@ export class ReplaySessionStore {
       // Anything that landed before it is overwritten, and older writes still out are past their timeout.
       this.landed = pending.index;
       this.confirmed = pending.version;
+      this.durable = { id: pending.id, seq: pending.seq };
       this.rewrite = false;
     }
     this.pumpWrites();
+    this.resolveWaiters();
+  }
+
+  private resolveWaiters(): void {
     for (const waiter of this.waiters) {
       if (this.confirmed < waiter.version) continue;
       clearTimeout(waiter.timer);

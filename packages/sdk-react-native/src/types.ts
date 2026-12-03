@@ -217,6 +217,21 @@ export interface CohorlyOptions {
    * it on. Default `false`.
    */
   trackScreenViews?: boolean;
+  /**
+   * Rewrites the URL of a failed-request breadcrumb (`captureExceptions`),
+   * shown in both `data.url` and the message, and of a session replay
+   * `$network` event (`sessionReplay.network`), after the query and fragment
+   * are dropped. Use it to remove ids or tokens from the path. A hook that
+   * throws or returns a non-string records "": the original URL is never the
+   * fallback. Stack frame file names are the one exception: they do not go
+   * through the hook and stay as the runtime reports them (the app bundle, or
+   * the Metro URL in development) because symbolication depends on them. The
+   * SDK emits no other URL on its own. The SDK's own requests are matched
+   * before the hook runs.
+   */
+  sanitizeUrl?: (url: string) => string;
+  /** Log SDK warnings (such as a throwing `sanitizeUrl`) with `console.warn`. Default `false`. */
+  debug?: boolean;
 }
 
 /**

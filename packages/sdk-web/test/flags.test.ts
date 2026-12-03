@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 const flagsResponse = {
   flags: {
@@ -33,6 +34,7 @@ describe("web feature flags", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     fetchMock = vi.fn(async () => jsonResponse(flagsResponse));
     vi.stubGlobal("fetch", fetchMock);
   });

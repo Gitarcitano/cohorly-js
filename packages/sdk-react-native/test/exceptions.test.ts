@@ -540,6 +540,88 @@ describe("automatic breadcrumbs (I)", () => {
     expect(JSON.stringify(fetchCrumbs)).not.toContain("frag");
   });
 
+  describe("sanitizeUrl", () => {
+    const installAppFetch = () => {
+      const appFetch = vi.fn(async () => new Response("nope", { status: 500 }));
+      globalThis.fetch = appFetch as unknown as typeof fetch;
+      return appFetch;
+    };
+    const fetchCrumbsOf = async (client: CohorlyClient, requests: FakeRequest[]) =>
+      (await breadcrumbsOf(client, requests)).filter((c) => c.category === "fetch");
+
+    it("shows the hook's result in data.url and the message, after dropping the query", async () => {
+      installAppFetch();
+      const sanitizeUrl = vi.fn((url: string) => url.replace(/\/customers\/[^/]+/, "/customers/:id"));
+      const { client, requests } = await makeClient({ captureExceptions: true, sanitizeUrl });
+
+      await globalThis.fetch("https://api.example.com/customers/maria-souza?token=s3cr3t");
+
+      const crumbs = await fetchCrumbsOf(client, requests);
+      expect(sanitizeUrl).toHaveBeenCalledWith("https://api.example.com/customers/maria-souza");
+      expect(crumbs.map((c) => c.message)).toEqual(["GET https://api.example.com/customers/:id 500"]);
+      expect((crumbs[0].data as { url: string }).url).toBe("https://api.example.com/customers/:id");
+      expect(JSON.stringify(crumbs)).not.toContain("maria-souza");
+    });
+
+    it("records an empty URL, never the original, when the hook throws, and warns only with debug", async () => {
+      installAppFetch();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const throwing = () => {
+        throw new Error("boom");
+      };
+
+      const quiet = await makeClient({ captureExceptions: true, sanitizeUrl: throwing });
+      await globalThis.fetch("https://api.example.com/customers/maria-souza");
+      const quietCrumbs = await fetchCrumbsOf(quiet.client, quiet.requests);
+      expect((quietCrumbs[0].data as { url: string }).url).toBe("");
+      expect(JSON.stringify(quietCrumbs)).not.toContain("maria-souza");
+      expect(warn).not.toHaveBeenCalled();
+
+      installAppFetch();
+      const loud = await makeClient({ captureExceptions: true, sanitizeUrl: throwing, debug: true });
+      await globalThis.fetch("https://api.example.com/customers/maria-souza");
+      const loudCrumbs = await fetchCrumbsOf(loud.client, loud.requests);
+      expect((loudCrumbs[0].data as { url: string }).url).toBe("");
+      expect(warn).toHaveBeenCalled();
+    });
+
+    it("records an empty URL when the hook returns an explicit empty string, not the original", async () => {
+      installAppFetch();
+      const { client, requests } = await makeClient({ captureExceptions: true, sanitizeUrl: () => "" });
+
+      await globalThis.fetch("https://api.example.com/customers/maria-souza?x=1");
+
+      const crumbs = await fetchCrumbsOf(client, requests);
+      expect(crumbs).toHaveLength(1);
+      expect((crumbs[0].data as { url: string }).url).toBe("");
+      expect(crumbs[0].message).not.toContain("api.example.com");
+      expect(crumbs[0].message).not.toContain("maria-souza");
+      expect(JSON.stringify(crumbs)).not.toContain("maria-souza");
+    });
+
+    it("records the URL as before without a hook", async () => {
+      installAppFetch();
+      const { client, requests } = await makeClient({ captureExceptions: true });
+
+      await globalThis.fetch("https://api.example.com/customers/maria-souza?x=1");
+
+      const crumbs = await fetchCrumbsOf(client, requests);
+      expect(crumbs.map((c) => c.message)).toEqual(["GET https://api.example.com/customers/maria-souza 500"]);
+      expect((crumbs[0].data as { url: string }).url).toBe("https://api.example.com/customers/maria-souza");
+    });
+
+    it("still ignores the SDK's own requests, matched on the raw URL before the hook", async () => {
+      installAppFetch();
+      const sanitizeUrl = vi.fn((url: string) => url);
+      const { client, requests } = await makeClient({ captureExceptions: true, sanitizeUrl });
+
+      await globalThis.fetch(`${API}/track?x=1`, { method: "POST" });
+
+      expect(await fetchCrumbsOf(client, requests)).toEqual([]);
+      expect(sanitizeUrl).not.toHaveBeenCalled();
+    });
+  });
+
   it("records navigation with route names only, and stops after unsubscribe", async () => {
     const { fetchImpl, requests } = createFakeFetch();
     const client = init({

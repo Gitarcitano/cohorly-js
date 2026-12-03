@@ -48,6 +48,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.TextView
 import com.cohorly.android.replay.internal.PixelCopyBitmapBuffer
+import com.cohorly.android.replay.internal.drawInto
 import com.cohorly.android.replay.internal.resolveScreenshotScale
 import com.cohorly.android.replay.internal.scaledScreenshotDimension
 import com.cohorly.android.replay.internal.twoStageCopySize
@@ -283,10 +284,11 @@ internal class PixelCopySource(private val mainHandler: Handler) : WindowPixelSo
 
 /** Draws [root]'s tree into [dest], scaled to its size; false when it cannot be drawn. */
 internal fun drawWindow(root: View, dest: Bitmap): Boolean = try {
-    val canvas = Canvas(dest)
     dest.eraseColor(Color.TRANSPARENT)
-    canvas.scale(dest.width / root.width.toFloat(), dest.height / root.height.toFloat())
-    root.draw(canvas)
+    dest.drawInto { canvas ->
+        canvas.scale(dest.width / root.width.toFloat(), dest.height / root.height.toFloat())
+        root.draw(canvas)
+    }
     true
 } catch (e: Throwable) {
     if (e is VirtualMachineError) throw e
@@ -552,32 +554,36 @@ internal class ScreenshotCapturer(
             Bitmap.Config.ARGB_8888,
         )
         try {
-            val canvas = Canvas(out)
-            canvas.drawColor(Color.BLACK)
-            val target = RectF()
-            for (layer in layers) {
-                target.set(
-                    layer.x * scale,
-                    layer.y * scale,
-                    (layer.x + layer.width) * scale,
-                    (layer.y + layer.height) * scale,
-                )
-                val bitmap = layer.lease?.bitmap
-                if (layer.cover || bitmap == null) {
-                    target.set(floor(target.left), floor(target.top), ceil(target.right), ceil(target.bottom))
-                    canvas.drawRect(target, maskPaint)
-                    continue
-                }
-                // One px of the final image, at least one of the copy.
-                val bleedX = ceil(bitmap.width / target.width()).coerceAtLeast(1f) * MASK_BLEED_PX
-                val bleedY = ceil(bitmap.height / target.height()).coerceAtLeast(1f) * MASK_BLEED_PX
-                paintMasks(bitmap, layer.masks, layer.width, layer.height, bleedX, bleedY)
-                canvas.drawBitmap(bitmap, null, target, bitmapPaint)
-            }
+            out.drawInto { canvas -> drawLayers(canvas, layers, scale) }
             return out
         } catch (e: Throwable) {
             out.recycle()
             throw e
+        }
+    }
+
+    /** Recorder thread: draws [layers] bottom to top on [canvas], the composite's. */
+    private fun drawLayers(canvas: Canvas, layers: List<Layer>, scale: Float) {
+        canvas.drawColor(Color.BLACK)
+        val target = RectF()
+        for (layer in layers) {
+            target.set(
+                layer.x * scale,
+                layer.y * scale,
+                (layer.x + layer.width) * scale,
+                (layer.y + layer.height) * scale,
+            )
+            val bitmap = layer.lease?.bitmap
+            if (layer.cover || bitmap == null) {
+                target.set(floor(target.left), floor(target.top), ceil(target.right), ceil(target.bottom))
+                canvas.drawRect(target, maskPaint)
+                continue
+            }
+            // One px of the final image, at least one of the copy.
+            val bleedX = ceil(bitmap.width / target.width()).coerceAtLeast(1f) * MASK_BLEED_PX
+            val bleedY = ceil(bitmap.height / target.height()).coerceAtLeast(1f) * MASK_BLEED_PX
+            paintMasks(bitmap, layer.masks, layer.width, layer.height, bleedX, bleedY)
+            canvas.drawBitmap(bitmap, null, target, bitmapPaint)
         }
     }
 
@@ -597,18 +603,19 @@ internal class ScreenshotCapturer(
         bleedY: Float,
     ) {
         if (rects.isEmpty()) return
-        val canvas = Canvas(bitmap)
         val scaleX = bitmap.width.toFloat() / sourceWidth
         val scaleY = bitmap.height.toFloat() / sourceHeight
         val mask = RectF()
-        for (rect in rects) {
-            mask.set(
-                floor(rect.left * scaleX) - bleedX,
-                floor(rect.top * scaleY) - bleedY,
-                ceil(rect.right * scaleX) + bleedX,
-                ceil(rect.bottom * scaleY) + bleedY,
-            )
-            canvas.drawRect(mask, maskPaint)
+        bitmap.drawInto { canvas ->
+            for (rect in rects) {
+                mask.set(
+                    floor(rect.left * scaleX) - bleedX,
+                    floor(rect.top * scaleY) - bleedY,
+                    ceil(rect.right * scaleX) + bleedX,
+                    ceil(rect.bottom * scaleY) + bleedY,
+                )
+                canvas.drawRect(mask, maskPaint)
+            }
         }
     }
 

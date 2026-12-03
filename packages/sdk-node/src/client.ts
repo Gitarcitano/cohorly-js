@@ -185,7 +185,9 @@ export class CohorlyNode {
     );
     // An empty value (a blank env var) means "not set", not an empty distinct_id.
     this.serverName = config.serverName || undefined;
-    this.projectRoot = path.resolve(config.projectRoot ?? process.cwd());
+    // Only a string for frame paths, never read from disk: the comment keeps
+    // Turbopack (Next.js 16) from tracing the whole app into the server output.
+    this.projectRoot = path.resolve(/*turbopackIgnore: true*/ config.projectRoot ?? process.cwd());
     this.flushTimeoutMs = config.flushTimeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS;
 
     this.people = createPeople((payload, callback) =>

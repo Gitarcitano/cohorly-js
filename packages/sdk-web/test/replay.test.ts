@@ -6,6 +6,7 @@ import type { Breadcrumb, CohorlyWebOptions, SessionReplayOptions, TrackedEvent 
 import { cohorly, init } from "../src/index.js";
 import type { ReplayChunk } from "../src/replay/sender.js";
 import { MAX_CHUNK_BYTES, ReplaySender } from "../src/replay/sender.js";
+import { clearAllCookies } from "./cookies.js";
 
 interface RrEvent {
   type: number;
@@ -155,6 +156,7 @@ describe("session replay", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     rr.record.mockClear();
     rr.state.stops = 0;
@@ -224,7 +226,7 @@ describe("session replay", () => {
   });
 
   describe("session mode (K3)", () => {
-    it("posts gzip chunks to /replay with the token header every 5 seconds", async () => {
+    it("posts gzip chunks to /replay as simple requests (token and compression in the query) every 5 seconds", async () => {
       vi.stubGlobal("CompressionStream", NodeCompressionStream);
       start({ sampleRate: 1 });
       await recording();
@@ -233,9 +235,9 @@ describe("session replay", () => {
       await vi.waitFor(() => expect(sentChunks()).toHaveLength(1));
 
       const [sent] = sentChunks();
-      expect(sent.url).toBe(`${API_HOST}/replay`);
-      expect(sent.headers["x-cohorly-token"]).toBe("tok-web");
-      expect(sent.headers["content-encoding"]).toBe("gzip");
+      expect(sent.url).toBe(`${API_HOST}/replay?token=tok-web&compression=gzip`);
+      // No x-cohorly-token, no content-encoding, a safelisted content type: no CORS preflight.
+      expect(sent.headers).toEqual({ "content-type": "text/plain;charset=UTF-8" });
       expect(sent.chunk).toMatchObject({ seq: 0, mode: "session", lib: "web", distinct_id: cohorly.getDistinctId() });
       expect(sent.chunk.events.map((e) => e.type)).toEqual([4, 2, 3]);
     });
@@ -252,7 +254,7 @@ describe("session replay", () => {
       await vi.advanceTimersByTimeAsync(5000);
 
       const chunks = sentChunks();
-      expect(chunks.every((c) => c.headers["content-encoding"] === undefined)).toBe(true);
+      expect(chunks.every((c) => c.url === `${API_HOST}/replay?token=tok-web`)).toBe(true);
       expect(new Set(chunks.map((c) => c.chunk.session_id)).size).toBe(1);
       expect(chunks.map((c) => c.chunk.seq)).toEqual([0, 1, 2]);
     });
@@ -447,7 +449,7 @@ describe("session replay", () => {
       const later = fetchMock.mock.calls
         .slice(before)
         .filter(([url]) => String(url).includes("/replay"))
-        .map(([, req]) => (req as { headers: Record<string, string> }).headers["x-cohorly-token"]);
+        .map(([url]) => new URL(String(url)).searchParams.get("token"));
       expect(later.length).toBeGreaterThan(0);
       expect(later.every((token) => token === "tok-other")).toBe(true);
     });

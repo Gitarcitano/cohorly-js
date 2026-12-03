@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cohorly, init } from "../src/index.js";
 import { onNavigation } from "../src/navigation.js";
+import { clearAllCookies } from "./cookies.js";
 
 const rrweb = vi.hoisted(() => ({ record: vi.fn((_options: unknown) => () => {}) }));
 vi.mock("@rrweb/record", () => ({ record: rrweb.record }));
@@ -74,6 +75,7 @@ describe("onNavigation", () => {
       vi.fn(async () => new Response("{}", { status: 200 })),
     );
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     // A fresh copy of the project's settings: adopted at once, with a URL trigger on the page navigated to.
     window.localStorage.setItem(

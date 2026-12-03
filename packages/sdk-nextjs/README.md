@@ -73,9 +73,9 @@ requests to third-party analytics hosts, and keeps `apiHost` private.
 
 ## Error tracking
 
-Server-side errors (server components, route handlers, server actions, middleware) are
-captured through Next.js's `onRequestError` hook (Next.js 15+). Re-export ours and set
-`COHORLY_TOKEN` on the server:
+Server-side errors (server components, route handlers, server actions and, on Next.js 15,
+middleware) are captured through Next.js's `onRequestError` hook (Next.js 15+). Re-export ours
+and set `COHORLY_TOKEN` on the server:
 
 ```ts
 // instrumentation.ts
@@ -96,6 +96,10 @@ vars `COHORLY_TOKEN`, `COHORLY_API_HOST` and `VERCEL_GIT_COMMIT_SHA` (the defaul
   functions do not freeze first, never rejects, and never touches the error.
 - The subpath resolves per runtime: `edge-light` / `workerd` / `worker` get a
   `fetch`-only build, Node.js gets one built on `@cohorly/node`.
+- Next.js 16 does not pass errors thrown in `proxy.ts` to `onRequestError`. Catch them in
+  the proxy, call `onRequestError(error, { path, method, headers: {} }, { routerKind:
+  "App Router", routePath: "/proxy", routeType: "proxy" })` from
+  `@cohorly/nextjs/instrumentation`, then rethrow.
 
 In the browser, pass `captureExceptions` to the provider and wrap client subtrees in
 `<CohorlyErrorBoundary>` (not the root layout's `children`, which would capture
@@ -114,4 +118,4 @@ and `examples/app-router` in this package's directory.
 
 | `onRequestError`, `createOnRequestError(options)` | `@cohorly/nextjs/instrumentation` | Server-side error tracking, see above. |
 
-Requires Next.js 13+ and React 18+ (peer dependencies); `onRequestError` needs Next.js 15+.
+Requires Next.js 13+ and React 18+ (peer dependencies); `onRequestError` needs Next.js 15+. Tested with Next.js 15 and 16; on Next.js 16, report `proxy.ts` errors yourself (see above).

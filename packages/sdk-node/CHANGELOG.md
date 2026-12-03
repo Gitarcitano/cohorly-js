@@ -1,5 +1,19 @@
 # @cohorly/node
 
+## 0.5.4
+
+### Patch Changes
+
+- 6480de1: Next.js 16 builds with Turbopack no longer warn "Dynamic filesystem access causes tracing of the whole project" for apps that import `@cohorly/node` (or `@cohorly/nextjs/instrumentation`), and no longer copy the whole project into the server output because of it.
+
+## 0.5.3
+
+### Patch Changes
+
+- Updated dependencies [9e9d277]
+- Updated dependencies [e372d2b]
+  - @cohorly/core@0.7.0
+
 ## 0.5.2
 
 ### Patch Changes

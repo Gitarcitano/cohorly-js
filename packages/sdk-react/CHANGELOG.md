@@ -1,5 +1,17 @@
 # @cohorly/react
 
+## 0.4.5
+
+### Patch Changes
+
+- Updated dependencies [9e9d277]
+- Updated dependencies [9e9d277]
+- Updated dependencies [6a1e22f]
+- Updated dependencies [e372d2b]
+- Updated dependencies [e372d2b]
+  - @cohorly/core@0.7.0
+  - @cohorly/web@0.8.0
+
 ## 0.4.4
 
 ### Patch Changes

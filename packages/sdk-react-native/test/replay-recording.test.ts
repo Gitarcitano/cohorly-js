@@ -11,9 +11,9 @@ import type { ErrorInfo } from "react";
 import { CohorlyClient } from "../src/client.js";
 import { teardownExceptionCapture } from "../src/exceptions/handlers.js";
 import { CohorlyErrorBoundary, init } from "../src/index.js";
-import { MAX_CHUNK_BYTES, MAX_CHUNK_EVENTS } from "../src/replay/chunks.js";
+import { eventUnits, headerBytes, MAX_CHUNK_BYTES, MAX_CHUNK_EVENTS } from "../src/replay/chunks.js";
 import { resolveNativeReplay } from "../src/replay/native.js";
-import { replayStorageKey } from "../src/replay/session.js";
+import { replayStorageKey, SEQ_RELAUNCH_MARGIN } from "../src/replay/session.js";
 import type { CohorlyOptions } from "../src/types.js";
 import { LIB_VERSION } from "../src/version.js";
 import { FakeStorage } from "./helpers.js";
@@ -57,6 +57,8 @@ function link(replay = fakeReplayModule()) {
 async function makeClient(
   options: Partial<CohorlyOptions> = {},
   respond?: (n: number, request: ReplayRequest) => Response | Promise<Response>,
+  /** Runs right after the constructor, before `ready` settles. */
+  beforeReady?: (client: CohorlyClient) => void,
 ) {
   const net = replayFetch(respond);
   const appState = fakeAppState();
@@ -75,6 +77,7 @@ async function makeClient(
     storage,
   });
   clients.push(client);
+  beforeReady?.(client);
   await client.ready;
   await client.exceptionsReady;
   await settle();
@@ -117,6 +120,13 @@ function shrinkingModule(fits: (level: number) => boolean) {
   });
   return { ...replay, mod };
 }
+
+/** A FullSnapshot `extra` bytes larger than `full()` with an empty image. */
+const sized = (timestamp: number, extra: number): RrEvent => ({
+  type: 2,
+  timestamp,
+  data: { wireframes: [{ base64: "s".repeat(extra) }] },
+});
 
 const errorEvent = (timestamp: number) => ({ type: 5, timestamp, data: { tag: "error", payload: {} } });
 
@@ -168,14 +178,14 @@ describe("session draw", () => {
     await advance(5000);
     expect(first.replays.map((r) => r.body.seq)).toEqual([0, 1]);
 
-    // A relaunch inside the session goes on from the persisted seq.
+    // A relaunch inside the session goes on from the persisted seq plus the margin (VEL-2370).
     first.client.stop();
     await settle();
     const relaunched = link();
     const second = await makeClient({ storage: first.storage });
     relaunched.capture(meta(Date.now()), full(Date.now()));
     await advance(5000);
-    expect(second.replays.map((r) => [r.body.session_id, r.body.seq])).toEqual([[event.properties.$session_id, 2]]);
+    expect(second.replays.map((r) => [r.body.session_id, r.body.seq])).toEqual([[event.properties.$session_id, 2 + SEQ_RELAUNCH_MARGIN]]);
   });
 
   it("drains at once when the app goes to background and on a captured exception, and sends no error-mode chunk", async () => {
@@ -428,28 +438,166 @@ describe("snapshot too large to send", () => {
     }
   });
 
-  it("error mode: an exception whose buffered snapshot is too large asks for it smaller; a later exception sends it", async () => {
+  it("error mode: a snapshot too large is asked smaller as it is buffered; the first exception sends the smaller one", async () => {
     const replay = link(shrinkingModule((level) => level >= 2));
     const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
     replay.capture(meta(T0), hugeFull(T0), touch(T0 + 100));
     await advance(5000);
-    client.captureException(new Error("one"));
-    await settle();
     expect(replay.mod.replayShrink.mock.calls).toEqual([[1]]);
-    replay.capture(touch(Date.now()));
     await advance(5000);
-    client.captureException(new Error("two"));
-    await settle();
     expect(replay.mod.replayShrink.mock.calls).toEqual([[1], [2]]);
-    expect(replays).toHaveLength(0);
+    const shrunkAt = T0 + 10_000;
     replay.capture(touch(Date.now()));
     await advance(5000);
-    client.captureException(new Error("three"));
+    const errorAt = Date.now();
+    client.captureException(new Error("first"));
     await settle();
     expect(replays).toHaveLength(1);
     expect(replays[0].body.mode).toBe("error");
-    expect(replays[0].body.events.map((e) => e.type)).toContain(2);
+    expect(replays[0].body.events).toEqual([
+      meta(shrunkAt),
+      full(shrunkAt),
+      touch(errorAt - 5000),
+      errorEvent(errorAt),
+    ]);
     expect(replay.mod.replayShrink.mock.calls).toEqual([[1], [2]]);
+    expect(replay.mod.replayCheckout).toHaveBeenCalledTimes(1);
+  });
+
+  it("error mode: older segments that fit stay in the window when a later snapshot is too large", async () => {
+    const replay = link(shrinkingModule(() => true));
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), full(T0), touch(T0 + 100));
+    replay.capture(meta(T0 + 1000), hugeFull(T0 + 1000), touch(T0 + 1100));
+    await advance(5000);
+    expect(replay.mod.replayShrink.mock.calls).toEqual([[1]]);
+    client.captureException(new Error("boom"));
+    await settle();
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.events).toEqual([
+      meta(T0),
+      full(T0),
+      touch(T0 + 100),
+      meta(T0 + 5000),
+      full(T0 + 5000),
+      errorEvent(T0 + 5000),
+    ]);
+  });
+
+  it("error mode: an exception that comes before the smaller snapshot waits for it and goes with it", async () => {
+    const replay = link(shrinkingModule((level) => level >= 1));
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), hugeFull(T0), touch(T0 + 100));
+    const errorAt = Date.now();
+    client.captureException(new Error("early"));
+    await settle();
+    expect(replay.mod.replayShrink.mock.calls).toEqual([[1]]);
+    // The smaller snapshot on its way is the one it waits for: no checkout on top of it.
+    expect(replay.mod.replayCheckout).not.toHaveBeenCalled();
+    expect(replays).toHaveLength(0);
+    await advance(5000);
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.mode).toBe("error");
+    expect(replays[0].body.events.map((e) => e.type)).toEqual([4, 2, 5]);
+    expect(replays[0].body.events.at(-1)).toEqual(errorEvent(errorAt));
+    // Sent once: a later drain sends nothing more.
+    await advance(10_000);
+    expect(replays).toHaveLength(1);
+  });
+
+  it("error mode: after a send, an exception on a new screen too large waits for its smaller snapshot", async () => {
+    const replay = link(shrinkingModule((level) => level >= 1));
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), full(T0), touch(T0 + 100));
+    await advance(5000);
+    client.captureException(new Error("one"));
+    await settle();
+    expect(replays).toHaveLength(1);
+    await advance(6000);
+    const twoAt = Date.now();
+    replay.capture(meta(twoAt), hugeFull(twoAt), touch(twoAt + 100));
+    client.captureException(new Error("two"));
+    await settle();
+    expect(replay.mod.replayShrink.mock.calls).toEqual([[1]]);
+    expect(replays).toHaveLength(1);
+    await advance(5000);
+    expect(replays).toHaveLength(2);
+    expect(replays[1].body.events.map((e) => e.type)).toEqual([4, 2, 5]);
+    expect(replays[1].body.events.at(-1)).toEqual(errorEvent(twoAt));
+  });
+
+  it("error mode: a buffered snapshot that no longer fits at the exception asks for a smaller one and goes with it", async () => {
+    const replay = link(shrinkingModule(() => true));
+    const { client, replays, sent } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    client.track("E");
+    const sessionId = (await sent()).find((e) => e.event === "E")?.properties.$session_id as string;
+    // A snapshot that just fits under the anonymous id, judged when it is buffered...
+    const budget = MAX_CHUNK_BYTES - headerBytes(sessionId, client.getDistinctId(), "error");
+    const base = eventUnits([JSON.stringify(meta(T0)), JSON.stringify(sized(T0, 0))], [4, 2])[0].bytes;
+    replay.capture(meta(T0), sized(T0, budget - 2 - base));
+    await advance(5000);
+    expect(replay.mod.replayShrink).not.toHaveBeenCalled();
+    // ...no longer fits under a longer distinct id at the exception.
+    client.identify("u".repeat(200));
+    const errorAt = Date.now();
+    client.captureException(new Error("boom"));
+    await settle();
+    expect(replay.mod.replayShrink.mock.calls).toEqual([[1]]);
+    expect(replays).toHaveLength(0);
+    await advance(5000);
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.events.map((e) => e.type)).toEqual([4, 2, 5]);
+    expect(replays[0].body.events.at(-1)).toEqual(errorEvent(errorAt));
+  });
+
+  it("error mode without shrink: a snapshot too large is buffered as before and asks for one checkout per exception, never a loop", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), hugeFull(T0), touch(T0 + 100));
+    await advance(5000);
+    expect(replay.mod.replayCheckout).not.toHaveBeenCalled();
+    client.captureException(new Error("boom"));
+    await settle();
+    expect(replay.mod.replayCheckout).toHaveBeenCalledTimes(1);
+    // The checkout brings the same screen, too large again: nothing more is asked.
+    replay.capture(meta(Date.now()), hugeFull(Date.now()));
+    for (let tick = 0; tick < 4; tick += 1) {
+      await advance(5000);
+      replay.capture(touch(Date.now()));
+    }
+    expect(replay.mod.replayCheckout).toHaveBeenCalledTimes(1);
+    expect(replays).toHaveLength(0);
+  });
+
+  it("error mode past the last level: the snapshot stays too large, nothing is sent, nothing waits, one warning", async () => {
+    g.__DEV__ = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const replay = link(shrinkingModule(() => false));
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), hugeFull(T0), touch(T0 + 100));
+    for (let tick = 0; tick < 4; tick += 1) await advance(5000);
+    expect(replay.mod.replayShrink.mock.calls).toEqual([[1], [2], [3]]);
+    client.captureException(new Error("one"));
+    await settle();
+    replay.capture(touch(Date.now()));
+    await advance(10_000);
+    client.captureException(new Error("two"));
+    await advance(10_000);
+    expect(replays).toHaveLength(0);
+    expect(replay.mod.replayShrink).toHaveBeenCalledTimes(3);
+    expect(replay.mod.replayCheckout).not.toHaveBeenCalled();
+    expect(warn.mock.calls.filter(([m]) => String(m).includes("too large"))).toHaveLength(1);
+    // A later screen that fits is sent with the next exception, never for the earlier ones.
+    const at = Date.now();
+    replay.capture(meta(at), full(at), touch(at + 100));
+    await advance(5000);
+    expect(replays).toHaveLength(0);
+    const threeAt = Date.now();
+    client.captureException(new Error("three"));
+    await settle();
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.events.map((e) => e.type)).toEqual([4, 2, 3, 5]);
+    expect(replays[0].body.events.at(-1)).toEqual(errorEvent(threeAt));
   });
 
   it("a new session's recording starts again at level 0", async () => {
@@ -806,6 +954,20 @@ describe("fatal JS errors", () => {
     expect(replays).toHaveLength(issued + 1);
     expect(replays.at(-1)?.body.events).toContainEqual(touch(T0 + 6100));
   });
+
+  it("the first fatal error after a snapshot too large is sent at once with the smaller snapshot", async () => {
+    const { current } = installErrorUtils();
+    const replay = link(shrinkingModule((level) => level >= 1));
+    const { replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 }, captureExceptions: true });
+    replay.capture(meta(T0), hugeFull(T0), touch(T0 + 100));
+    await advance(10_000);
+    replay.capture(touch(Date.now()));
+    current()(new Error("fatal"), true);
+    await settle();
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.mode).toBe("error");
+    expect(replays[0].body.events.map((e) => e.type)).toEqual([4, 2, 3, 5]);
+  });
 });
 
 describe("POST /replay outcomes in the client", () => {
@@ -1020,5 +1182,349 @@ describe("without a working native module", () => {
     expect(replays).toHaveLength(0);
     client.track("E");
     expect((await sent()).find((e) => e.event === "E")).toBeDefined();
+  });
+});
+
+describe("pause and resume by the app (VEL-2247)", () => {
+  const MIN = 60_000;
+  const sessionOf = (events: { event: string; properties: Record<string, any> }[], name: string) =>
+    events.find((e) => e.event === name)?.properties.$session_id;
+
+  it("pausing a session recording sends what it captured to its session and stops the recorder once", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient();
+    replay.capture(meta(T0), full(T0), touch(T0 + 10));
+    vi.setSystemTime(T0 + 100);
+    client.pauseSessionReplay();
+    await settle();
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body).toMatchObject({ mode: "session", seq: 0, events: [meta(T0), full(T0), touch(T0 + 10)] });
+    expect(replay.mod.replayStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends no replay chunk while paused, whatever the drain timer and tracked events do; events keep flowing", async () => {
+    const replay = link();
+    const { client, replays, sent } = await makeClient();
+    client.track("Before");
+    client.pauseSessionReplay();
+    await settle();
+    replay.capture(meta(T0 + 100), full(T0 + 100), touch(T0 + 200));
+    client.track("During");
+    await advance(30_000);
+    client.track("During 2");
+    await advance(30_000);
+    expect(replays).toHaveLength(0);
+    const events = await sent();
+    expect(events.map((e) => e.event)).toEqual(expect.arrayContaining(["Before", "During", "During 2"]));
+    expect(sessionOf(events, "During")).toBe(sessionOf(events, "Before"));
+  });
+
+  it("resuming starts the recorder and the next chunk begins at a Meta + FullSnapshot, in the same session, with the next seq", async () => {
+    const replay = link();
+    const { client, replays, sent } = await makeClient();
+    replay.capture(meta(T0), full(T0));
+    await advance(5000);
+    expect(replays.map((r) => r.body.seq)).toEqual([0]);
+
+    client.pauseSessionReplay();
+    await advance(10_000);
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(1);
+    client.resumeSessionReplay();
+    await settle();
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(2);
+
+    const at = Date.now();
+    replay.capture(touch(at - 1)); // a stale mutation: dropped until a snapshot
+    replay.capture(meta(at), full(at, "back"), touch(at + 5));
+    await advance(5000);
+    expect(replays).toHaveLength(2);
+    expect(replays[1].body.seq).toBe(1);
+    expect(replays[1].body.session_id).toBe(replays[0].body.session_id);
+    expect(replays[1].body.events).toEqual([meta(at), full(at, "back"), touch(at + 5)]);
+    client.track("After");
+    expect(sessionOf(await sent(), "After")).toBe(replays[0].body.session_id);
+  });
+
+  it("error mode: pausing drops the buffer, an error while paused sends nothing, an error after resuming sends only what was recorded after it", async () => {
+    const replay = link();
+    const { client, replays, sent } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), full(T0, "before"), touch(T0 + 100));
+    await advance(5000);
+    client.pauseSessionReplay();
+    await settle();
+    expect(replay.mod.replayStop).toHaveBeenCalledTimes(1);
+
+    client.captureException(new Error("while paused"));
+    await advance(10_000);
+    expect(replays).toHaveLength(0);
+    // The exception itself is still tracked.
+    expect((await sent()).filter((e) => e.event === "$exception")).toHaveLength(1);
+
+    client.resumeSessionReplay();
+    await settle();
+    const resumedAt = Date.now();
+    replay.capture(meta(resumedAt), full(resumedAt, "after"), touch(resumedAt + 50));
+    await advance(5000);
+    expect(replays).toHaveLength(0);
+    client.captureException(new Error("after resume"));
+    await settle();
+    expect(replays).toHaveLength(1);
+    const { body } = replays[0];
+    expect(body.mode).toBe("error");
+    expect(body.events[0]).toEqual(meta(resumedAt));
+    expect(body.events.every((e) => e.timestamp >= resumedAt)).toBe(true);
+    expect(JSON.stringify(body.events)).not.toContain("before");
+  });
+
+  it("frames the recorder captured after the app asked to pause are never sent", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient();
+    replay.capture(meta(T0), full(T0), touch(T0 + 10));
+    vi.setSystemTime(T0 + 100);
+    client.pauseSessionReplay();
+    replay.capture(touch(T0 + 200), touch(T0 + 300));
+    await settle();
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.events).toEqual([meta(T0), full(T0), touch(T0 + 10)]);
+  });
+
+  it("a pause right after a resume still queued cuts at its own time, keeping frames recorded after the resume", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient();
+    replay.capture(meta(T0), full(T0));
+    await advance(5000);
+    vi.setSystemTime(T0 + 6000);
+    client.pauseSessionReplay();
+    await settle();
+    vi.setSystemTime(T0 + 20_000);
+    client.resumeSessionReplay();
+    client.pauseSessionReplay();
+    // Recorded after the first pause's time, before the second's.
+    replay.capture(meta(T0 + 10_000), full(T0 + 10_000), touch(T0 + 10_100));
+    await settle();
+    const sent = replays.flatMap((r) => r.body.events);
+    expect(sent).toContainEqual(touch(T0 + 10_100));
+  });
+
+  it("a pause and a resume in the same turn still stop the recorder and drop the error buffer", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    replay.capture(meta(T0), full(T0, "before"), touch(T0 + 100));
+    await advance(5000);
+    client.pauseSessionReplay();
+    client.resumeSessionReplay();
+    await settle();
+    expect(replay.mod.replayStop).toHaveBeenCalledTimes(1);
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(2);
+    const at = Date.now();
+    replay.capture(meta(at), full(at, "after"), touch(at + 50));
+    await advance(5000);
+    client.captureException(new Error("after resume"));
+    await settle();
+    expect(replays).toHaveLength(1);
+    expect(JSON.stringify(replays[0].body.events)).not.toContain("before");
+  });
+
+  it("error mode: an error still waiting for its snapshot when the app pauses is not sent after resuming", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient({ sessionReplay: { onErrorSampleRate: 1 } });
+    // No snapshot captured yet: the error waits for the one its checkout asks for.
+    client.captureException(new Error("before the pause"));
+    await settle();
+    client.pauseSessionReplay();
+    await settle();
+    client.resumeSessionReplay();
+    await settle();
+    const at = Date.now();
+    replay.capture(meta(at), full(at), touch(at + 5));
+    await advance(10_000);
+    expect(replays).toHaveLength(0);
+  });
+
+  describe("calls with no effect never throw", () => {
+    it("the module functions before init() do nothing", async () => {
+      vi.resetModules();
+      // A fresh module: no init() has run in it, whatever the other tests did.
+      const { pauseSessionReplay, resumeSessionReplay } = await import("../src/index.js");
+      expect(() => {
+        pauseSessionReplay();
+        resumeSessionReplay();
+      }).not.toThrow();
+    });
+
+    it("resuming after optOutTracking() during the pause does not start the recorder", async () => {
+      const replay = link();
+      const { client } = await makeClient();
+      client.pauseSessionReplay();
+      await settle();
+      client.optOutTracking();
+      await settle();
+      client.resumeSessionReplay();
+      await advance(10_000);
+      expect(replay.mod.replayStart).toHaveBeenCalledTimes(1);
+    });
+
+    it("replay off: no native module is touched", async () => {
+      const replay = link();
+      const { client, replays, sent } = await makeClient({ sessionReplay: undefined });
+      expect(() => {
+        client.pauseSessionReplay();
+        client.resumeSessionReplay();
+      }).not.toThrow();
+      await advance(10_000);
+      expect(replay.mod.replayStart).not.toHaveBeenCalled();
+      expect(replay.mod.replayStop).not.toHaveBeenCalled();
+      expect(replays).toHaveLength(0);
+      client.track("E");
+      expect((await sent()).find((e) => e.event === "E")).toBeDefined();
+    });
+
+    it("a session not drawn: the pause has no effect and the recorder never starts", async () => {
+      vi.spyOn(Math, "random").mockReturnValue(0.9);
+      const replay = link();
+      const { client, replays } = await makeClient({ sessionReplay: { sampleRate: 0.5 } });
+      expect(() => {
+        client.pauseSessionReplay();
+        client.resumeSessionReplay();
+      }).not.toThrow();
+      await advance(10_000);
+      expect(replay.mod.replayStart).not.toHaveBeenCalled();
+      expect(replay.mod.replayStop).not.toHaveBeenCalled();
+      expect(replays).toHaveLength(0);
+    });
+
+    it("resume without a pause neither stops nor restarts the recorder", async () => {
+      const replay = link();
+      const { client, replays } = await makeClient();
+      client.resumeSessionReplay();
+      await settle();
+      expect(replay.mod.replayStart).toHaveBeenCalledTimes(1);
+      expect(replay.mod.replayStop).not.toHaveBeenCalled();
+      replay.capture(meta(T0), full(T0));
+      await advance(5000);
+      expect(replays).toHaveLength(1);
+    });
+
+    it("pausing twice stops once; resuming twice starts once more", async () => {
+      const replay = link();
+      const { client } = await makeClient();
+      client.pauseSessionReplay();
+      client.pauseSessionReplay();
+      await settle();
+      expect(replay.mod.replayStop).toHaveBeenCalledTimes(1);
+      client.resumeSessionReplay();
+      client.resumeSessionReplay();
+      await settle();
+      expect(replay.mod.replayStart).toHaveBeenCalledTimes(2);
+      expect(replay.mod.replayStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("the end of a quota pause does not turn the recorder back on while the app has it paused", async () => {
+    const replay = link();
+    const sessionReplay = { sampleRate: 1, onErrorSampleRate: 0 };
+    const { client, replays } = await makeClient({ sessionReplay }, (n) => (n === 1 ? quotaRefusal() : new Response("", { status: 200 })));
+    replay.capture(meta(T0), full(T0), touch(T0 + 1));
+    await advance(5000);
+    expect(replays).toHaveLength(1);
+
+    client.pauseSessionReplay();
+    await settle();
+    expect(replay.mod.replayStop).toHaveBeenCalledTimes(1);
+
+    const end = T0 + 5000 + 3_600_000;
+    vi.setSystemTime(end + 1);
+    replay.capture(meta(end + 1), full(end + 1));
+    await advance(10_000);
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(1);
+    expect(replays).toHaveLength(1);
+  });
+
+  it("resuming during a quota pause records in the mode the quota dictates (error), not session", async () => {
+    const replay = link();
+    const sessionReplay = { sampleRate: 1, onErrorSampleRate: 0 };
+    const { client, replays } = await makeClient({ sessionReplay }, (n) => (n === 1 ? quotaRefusal() : new Response("", { status: 200 })));
+    replay.capture(meta(T0), full(T0), touch(T0 + 1));
+    await advance(5000);
+    expect(replays).toHaveLength(1);
+
+    client.pauseSessionReplay();
+    await settle();
+    client.resumeSessionReplay();
+    await settle();
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(2);
+
+    const at = Date.now();
+    replay.capture(meta(at), full(at), touch(at + 1));
+    await advance(10_000);
+    // Session mode would have uploaded it.
+    expect(replays).toHaveLength(1);
+    client.captureException(new Error("boom"));
+    await settle();
+    expect(replays.slice(1).map((r) => r.body.mode)).toEqual(["error"]);
+  });
+
+  it("a pause right after construction, before ready, keeps the recorder from ever starting until resume", async () => {
+    const replay = link();
+    const { client, replays } = await makeClient({}, undefined, (c) => c.pauseSessionReplay());
+    await advance(10_000);
+    expect(replay.mod.replayStart).not.toHaveBeenCalled();
+    expect(replays).toHaveLength(0);
+
+    client.resumeSessionReplay();
+    await settle();
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(1);
+    const at = Date.now();
+    replay.capture(meta(at), full(at));
+    await advance(5000);
+    expect(replays).toHaveLength(1);
+    expect(replays[0].body.events).toEqual([meta(at), full(at)]);
+  });
+
+  it("a session not drawn that rotates to a drawn one during the pause stays paused until resume, then records into the new session", async () => {
+    vi.spyOn(Math, "random").mockReturnValueOnce(0.9).mockReturnValue(0.1);
+    const replay = link();
+    const { client, replays, sent } = await makeClient({ sessionReplay: { sampleRate: 0.5 } });
+    client.track("Old");
+    client.pauseSessionReplay();
+    await settle();
+
+    vi.setSystemTime(Date.now() + 30 * MIN + 1);
+    client.track("New");
+    await settle();
+    const events = await sent();
+    const oldId = sessionOf(events, "Old");
+    const newId = sessionOf(events, "New");
+    expect(newId).not.toBe(oldId);
+    expect(replay.mod.replayStart).not.toHaveBeenCalled();
+    replay.capture(meta(Date.now()), full(Date.now()));
+    await advance(10_000);
+    expect(replay.mod.replayStart).not.toHaveBeenCalled();
+    expect(replays).toHaveLength(0);
+
+    client.resumeSessionReplay();
+    await settle();
+    expect(replay.mod.replayStart).toHaveBeenCalledTimes(1);
+    const at = Date.now();
+    replay.capture(meta(at), full(at));
+    await advance(5000);
+    expect(replays.map((r) => [r.body.session_id, r.body.seq])).toEqual([[newId, 0]]);
+  });
+
+  it("a new client starts without the previous client's pause", async () => {
+    const first = link();
+    const one = await makeClient();
+    one.client.pauseSessionReplay();
+    await settle();
+    expect(first.mod.replayStop).toHaveBeenCalledTimes(1);
+    one.client.stop();
+    await settle();
+
+    const second = link();
+    const two = await makeClient({ storage: one.storage });
+    expect(second.mod.replayStart).toHaveBeenCalledTimes(1);
+    second.capture(meta(Date.now()), full(Date.now()));
+    await advance(5000);
+    expect(two.replays).toHaveLength(1);
   });
 });

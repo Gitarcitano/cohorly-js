@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CohorlyWebOptions, TrackedEvent } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 /** Blob stand-in that keeps what was passed in, so the beacon body can be read back. */
 class RecordingBlob {
@@ -11,6 +12,7 @@ const flag = (enabled: boolean) => ({ enabled, variant: null, payload: null, rea
 
 function setup(flags: Record<string, unknown> | null = null) {
   window.localStorage.clear();
+  clearAllCookies();
   const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
     if (flags && String(url).endsWith("/flags/evaluate")) {
       return new Response(JSON.stringify({ flags }), { status: 200 });

@@ -84,7 +84,10 @@ export function normalizeIframeOrigins(
 
 /** What the child needs from replay.ts (loaded with import(), never eagerly). */
 export interface RelayReplayModule {
-  recordOptions(options: SessionReplayOptions): Record<string, unknown>;
+  recordOptions(
+    options: SessionReplayOptions,
+    extra?: { log?: (...args: unknown[]) => void },
+  ): Record<string, unknown>;
   loadRecorder(): Promise<RecordModule>;
 }
 
@@ -163,7 +166,11 @@ export function startIframeRelay(deps: IframeRelayDeps): IframeRelay | null {
         const { record } = await mod.loadRecorder();
         if (mine !== generation) return;
         // In a cross-origin child rrweb forwards every event to window.parent itself.
-        stopRecord = record({ ...mod.recordOptions(deps.options), recordCrossOriginIframes: true }) ?? null;
+        stopRecord =
+          record({
+            ...mod.recordOptions(deps.options, { log: deps.log }),
+            recordCrossOriginIframes: true,
+          }) ?? null;
         takeSnapshot = record.takeFullSnapshot;
         state = "relaying";
       })

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CohorlyWebOptions, TrackedEvent } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 const API_HOST = "https://ingest.example.com";
 
@@ -20,6 +21,7 @@ describe("opt-out and captureExceptions on the web SDK", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     fetchMock = vi.fn(async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) }));
     vi.stubGlobal("fetch", fetchMock);
   });

@@ -170,7 +170,9 @@ describe("useFeatureFlag / useFeatureFlagPayload", () => {
     let calls = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => {
+      vi.fn(async (url: unknown) => {
+        // The first-touch /engage of a fresh browser is not a flags evaluation.
+        if (!String(url).endsWith("/flags/evaluate")) return { ok: true, status: 200, headers: { get: () => null } };
         calls += 1;
         if (calls === 1) await gate;
         else await new Promise(() => {});

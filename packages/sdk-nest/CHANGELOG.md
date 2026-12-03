@@ -1,5 +1,18 @@
 # @cohorly/nest
 
+## 0.4.4
+
+### Patch Changes
+
+- Updated dependencies [6480de1]
+  - @cohorly/node@0.5.4
+
+## 0.4.3
+
+### Patch Changes
+
+- @cohorly/node@0.5.3
+
 ## 0.4.2
 
 ### Patch Changes

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createCohorlyProxy } from "../src/server.js";
+import { createCohorlyProxy, readCohorlyDeviceId } from "../src/server.js";
 
 function fetchMock(body: unknown = { flags: {} }) {
   const mock = vi.fn(
@@ -123,5 +123,257 @@ describe("createCohorlyProxy", () => {
     const [url, init] = mock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("http://localhost:4000/replay");
     expect((init.headers as Record<string, string>)["x-cohorly-token"]).toBe("tok-srv");
+  });
+});
+
+function postWith(path: string, body: unknown, headers: Record<string, string> = {}, origin = "https://app.example.com") {
+  return new Request(`${origin}${path}`, {
+    method: "POST",
+    body: JSON.stringify(body),
+    headers,
+  });
+}
+
+function upstreamBody(mock: ReturnType<typeof vi.fn>, call = 0) {
+  return JSON.parse((mock.mock.calls[call] as unknown as [string, RequestInit])[1].body as string);
+}
+
+describe("deviceCookie off (default)", () => {
+  it("never sends Set-Cookie and 404s the /device routes", async () => {
+    fetchMock({ status: 1 });
+    const { GET, POST } = createCohorlyProxy({ apiHost: "http://localhost:4000" });
+
+    const res = await POST(
+      postWith("/api/cohorly/track", [{ event: "e", properties: { distinct_id: "d1", $device_id: "d1" } }]),
+    );
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect((await GET(new Request("https://app.example.com/api/cohorly/device"))).status).toBe(404);
+    expect((await POST(postWith("/api/cohorly/device/reset", { device_id: "x" }))).status).toBe(404);
+    expect((await POST(postWith("/api/cohorly/device/reset", { clear: true }))).status).toBe(404);
+  });
+
+  it("leaves track bodies untouched even with a cookie", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000" });
+    const events = [{ event: "e", properties: { distinct_id: "anon-new", $device_id: "anon-new" } }];
+    await POST(postWith("/api/cohorly/track", events, { cookie: "cohorly_device_id=old-dev" }));
+    expect(upstreamBody(mock)).toEqual(events);
+  });
+});
+
+describe("deviceCookie on", () => {
+  it("sets an HttpOnly; SameSite=Lax; Path=/ cookie from the first valid $device_id, Secure on https", async () => {
+    fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const res = await POST(
+      postWith("/api/cohorly/track", [
+        { event: "a", properties: { distinct_id: "x", $device_id: "bad value; Domain=evil" } },
+        { event: "b", properties: { distinct_id: "dev-1", $device_id: "dev-1" } },
+      ]),
+    );
+    const cookie = res.headers.get("set-cookie") ?? "";
+    expect(cookie).toContain("cohorly_device_id=dev-1");
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Lax");
+    expect(cookie).toContain("Path=/");
+    expect(cookie).toContain("Max-Age=31536000");
+    expect(cookie).toContain("Secure");
+    expect(cookie).not.toContain("evil");
+  });
+
+  it("omits Secure on http unless configured, and honours custom options", async () => {
+    fetchMock({ status: 1 });
+    const plain = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const r1 = await plain.POST(
+      postWith("/api/cohorly/track", { event: "a", properties: { distinct_id: "d", $device_id: "d" } }, {}, "http://localhost:3000"),
+    );
+    expect(r1.headers.get("set-cookie")).not.toContain("Secure");
+
+    const custom = createCohorlyProxy({
+      apiHost: "http://localhost:4000",
+      deviceCookie: { name: "my_dev", secure: true, domain: ".example.com", maxAgeSeconds: 60, sameSite: "strict" },
+    });
+    const r2 = await custom.POST(
+      postWith("/api/cohorly/track", { event: "a", properties: { distinct_id: "d", $device_id: "d" } }, {}, "http://localhost:3000"),
+    );
+    const c = r2.headers.get("set-cookie") ?? "";
+    expect(c).toContain("my_dev=d");
+    expect(c).toContain("Secure");
+    expect(c).toContain("Domain=.example.com");
+    expect(c).toContain("Max-Age=60");
+    expect(c).toContain("SameSite=Strict");
+  });
+
+  it("rejects unsafe cookie names and domains at creation", () => {
+    expect(() => createCohorlyProxy({ deviceCookie: { name: "a;b" } })).toThrow();
+    expect(() => createCohorlyProxy({ deviceCookie: { name: "a b" } })).toThrow();
+    expect(() => createCohorlyProxy({ deviceCookie: { domain: ".x.com\r\nSet-Cookie: y=1" } })).toThrow();
+    expect(() => createCohorlyProxy({ deviceCookie: { domain: "x.com; HttpOnly" } })).toThrow();
+  });
+
+  it("never sets the cookie when no $device_id is valid", async () => {
+    fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const res = await POST(
+      postWith("/api/cohorly/track", [
+        { event: "a", properties: { distinct_id: "x", $device_id: "a".repeat(129) } },
+        { event: "b", properties: { distinct_id: "y", $device_id: "has space" } },
+      ]),
+    );
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("only sets the cookie on a 2xx upstream answer", async () => {
+    const mock = vi.fn(async () => new Response('{"status":0}', { status: 429, headers: { "retry-after": "3" } }));
+    vi.stubGlobal("fetch", mock);
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const res = await POST(
+      postWith("/api/cohorly/track", { event: "a", properties: { distinct_id: "d", $device_id: "d" } }),
+    );
+    expect(res.status).toBe(429);
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("never forwards the incoming Cookie header upstream", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    await POST(
+      postWith(
+        "/api/cohorly/track",
+        { event: "a", properties: { distinct_id: "d", $device_id: "d" } },
+        { cookie: "session=secret; cohorly_device_id=d" },
+      ),
+    );
+    await POST(
+      postWith("/api/cohorly/engage", { distinct_id: "d", $set: { a: 1 } }, { cookie: "session=secret" }),
+    );
+    for (const call of mock.mock.calls as unknown as [string, RequestInit][]) {
+      const headers = new Headers(call[1].headers);
+      expect(headers.get("cookie")).toBeNull();
+    }
+  });
+
+  it("moves only explicit anonymous SDK events onto the cookie device id and avoids re-emitting Set-Cookie when cookie exists", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const res = await POST(
+      postWith(
+        "/api/cohorly/track",
+        [
+          { event: "a", properties: { distinct_id: "anon-new", $device_id: "anon-new" } },
+          { event: "b", properties: { distinct_id: "anon-new" } },
+          { event: "c", properties: { distinct_id: "", $device_id: "" } },
+        ],
+        { cookie: "cohorly_device_id=dev-old" },
+      ),
+    );
+    expect(upstreamBody(mock)).toEqual([
+      { event: "a", properties: { distinct_id: "dev-old", $device_id: "dev-old" } },
+      { event: "b", properties: { distinct_id: "anon-new" } },
+      { event: "c", properties: { distinct_id: "", $device_id: "" } },
+    ]);
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("on identified events rewrites only $device_id, never distinct_id or $user_id", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    await POST(
+      postWith(
+        "/api/cohorly/track",
+        [
+          { event: "a", properties: { distinct_id: "user-1", $user_id: "user-1", $device_id: "anon-new" } },
+          { event: "b", properties: { distinct_id: "user-empty", $user_id: "", $device_id: "anon-new" } },
+        ],
+        { cookie: "cohorly_device_id=dev-old" },
+      ),
+    );
+    expect(upstreamBody(mock)).toEqual([
+      { event: "a", properties: { distinct_id: "user-1", $user_id: "user-1", $device_id: "dev-old" } },
+      { event: "b", properties: { distinct_id: "user-empty", $user_id: "", $device_id: "anon-new" } },
+    ]);
+  });
+
+  it("leaves an event whose distinct_id is neither the device nor a user alone", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const events = [{ event: "a", properties: { distinct_id: "custom", $device_id: "anon" } }];
+    await POST(postWith("/api/cohorly/track", events, { cookie: "cohorly_device_id=dev-old" }));
+    expect(upstreamBody(mock)).toEqual(events);
+  });
+
+  it("ignores an invalid cookie value", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const events = [{ event: "a", properties: { distinct_id: "anon", $device_id: "anon" } }];
+    const res = await POST(postWith("/api/cohorly/track", events, { cookie: "cohorly_device_id=bad%20value" }));
+    expect(upstreamBody(mock)).toEqual(events);
+    expect(res.headers.get("set-cookie")).toContain("cohorly_device_id=anon");
+  });
+
+  it("rewrites /alias to the cookie id only for valid distinct alias/user payloads", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    await POST(postWith("/api/cohorly/alias", { alias: "anon-new", distinct_id: "user-1" }, { cookie: "cohorly_device_id=dev-old" }));
+    expect(upstreamBody(mock)).toEqual({ alias: "dev-old", distinct_id: "user-1" });
+
+    await POST(postWith("/api/cohorly/alias", { alias: "same", distinct_id: "same" }, { cookie: "cohorly_device_id=dev-old" }));
+    expect(upstreamBody(mock, 1)).toEqual({ alias: "same", distinct_id: "same" });
+
+    await POST(postWith("/api/cohorly/alias", { alias: "bad alias", distinct_id: "user-1" }, { cookie: "cohorly_device_id=dev-old" }));
+    expect(upstreamBody(mock, 2)).toEqual({ alias: "bad alias", distinct_id: "user-1" });
+
+    await POST(postWith("/api/cohorly/alias", { alias: "anon-new", distinct_id: "" }, { cookie: "cohorly_device_id=dev-old" }));
+    expect(upstreamBody(mock, 3)).toEqual({ alias: "anon-new", distinct_id: "" });
+  });
+
+  it("GET /device returns the cookie id (or null) with no-store", async () => {
+    fetchMock();
+    const { GET } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const withCookie = await GET(
+      new Request("https://app.example.com/api/cohorly/device", { headers: { cookie: "cohorly_device_id=dev-1" } }),
+    );
+    expect(withCookie.status).toBe(200);
+    expect(withCookie.headers.get("cache-control")).toBe("no-store");
+    expect(await withCookie.json()).toEqual({ device_id: "dev-1" });
+    const without = await GET(new Request("https://app.example.com/api/cohorly/device"));
+    expect(await without.json()).toEqual({ device_id: null });
+    expect((await GET(new Request("https://app.example.com/api/cohorly/track"))).status).toBe(404);
+  });
+
+  it("POST /device/reset rotates or clears the cookie locally, never upstream", async () => {
+    const mock = fetchMock();
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    const rotated = await POST(postWith("/api/cohorly/device/reset", { device_id: "dev-2" }));
+    expect(rotated.status).toBe(200);
+    expect(rotated.headers.get("set-cookie")).toContain("cohorly_device_id=dev-2");
+    expect(rotated.headers.get("set-cookie")).toContain("HttpOnly");
+
+    const cleared = await POST(postWith("/api/cohorly/device/reset", { clear: true }));
+    expect(cleared.status).toBe(200);
+    expect(cleared.headers.get("set-cookie")).toContain("Max-Age=0");
+
+    const invalid = await POST(postWith("/api/cohorly/device/reset", { device_id: "x;Domain=evil" }));
+    expect(invalid.status).toBe(400);
+    expect(invalid.headers.get("set-cookie")).toBeNull();
+
+    const crossSite = await POST(
+      postWith("/api/cohorly/device/reset", { device_id: "dev-3" }, { "sec-fetch-site": "cross-site" }),
+    );
+    expect(crossSite.status).toBe(403);
+    expect(crossSite.headers.get("set-cookie")).toBeNull();
+    expect(mock).not.toHaveBeenCalled();
+  });
+});
+
+describe("readCohorlyDeviceId", () => {
+  it("reads from a Request, Headers or a cookie store, validating the value", () => {
+    const req = new Request("https://app.example.com/", { headers: { cookie: "a=1; cohorly_device_id=dev-9" } });
+    expect(readCohorlyDeviceId(req)).toBe("dev-9");
+    expect(readCohorlyDeviceId(new Headers({ cookie: "cohorly_device_id=dev-8" }))).toBe("dev-8");
+    expect(readCohorlyDeviceId({ get: () => ({ value: "dev-7" }) })).toBe("dev-7");
+    expect(readCohorlyDeviceId({ get: () => undefined })).toBeNull();
+    expect(readCohorlyDeviceId(new Headers({ cookie: "cohorly_device_id=bad%20id" }))).toBeNull();
+    expect(readCohorlyDeviceId(new Headers({ cookie: "mine=dev-6" }), { name: "mine" })).toBe("dev-6");
   });
 });

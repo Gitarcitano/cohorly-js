@@ -239,7 +239,10 @@ init({ token: "YOUR_PROJECT_TOKEN", storage: AsyncStorage, captureExceptions: tr
   waiting at most 1.5 s), tracks unhandled promise rejections on Hermes, and
   records `app.lifecycle` (AppState) and `fetch` (status 400+ or rejected,
   no query or fragment, never the SDK's own requests) breadcrumbs. With the
-  default (omitted) nothing global is touched. `captureExceptions: false` also
+  default (omitted) nothing global is touched. `sanitizeUrl: (url) => string`
+  rewrites the `fetch` breadcrumb URL (message and `data.url`, after the query
+  is dropped) and the URL of session replay network entries; a hook that throws or returns a non-string records an empty URL,
+  and `debug: true` logs a warning. `captureExceptions: false` also
   blocks manual `captureException()`: no `$exception` is sent. `optOutTracking()`
   blocks them too.
 - Exceptions have their own persisted queue (`maxExceptionQueueSize`, default
@@ -360,6 +363,8 @@ init({
 | `mode` | `"screenshot"` | `"screenshot"`: each screen is an image, masked before it is encoded. `"wireframe"` (experimental): views described as boxes and text. |
 | `maskAllImages` | `true` | Masks every image, in both modes. |
 | `remoteConfig` | `false` | Reads the rates and minimum duration saved in Settings > Session replay (see below). |
+| `network` | `true` | Records the app's JS `fetch` and `XMLHttpRequest` requests for the player's Network tab (see below). |
+| `console` | `true` | Records the app's JS `console.log`, `info`, `warn` and `error` for the player's Console tab (see below). |
 
 Replay is on when one rate is above 0. Then every event, `$exception` included,
 carries `$session_id`, and the session is drawn once (kept across relaunches):
@@ -394,6 +399,82 @@ import { CohorlyMask } from "@cohorly/react-native";
 `CohorlyMask` takes every `View` prop except `testID`: the recorders find it
 by a reserved testID (`cohorly-no-capture`). Put the testID your e2e tests use
 on a child, as above.
+
+### Network and console
+
+While a session is being recorded, the player's Network and Console tabs show
+what the app's JavaScript did, at the right time in the recording. Both are
+sent inside the replay chunks (no request of their own) and only while
+recording with the app on screen: nothing is kept in the background,
+while replay is off or paused, for a session not drawn for recording, or
+before the recording's first screen.
+
+- **Network** (`network`, default `true`): one entry per `fetch` and
+  `XMLHttpRequest` with the method, the URL without query, fragment or
+  `user:password@` credentials (then
+  passed through your `sanitizeUrl`, when set), the status (`0` for a network
+  error or a timeout) and the duration. Headers and bodies are never recorded.
+  The SDK's own requests to `apiHost` are left out. A `fetch` built on
+  `XMLHttpRequest` (React Native's default `fetch`) is one entry, not two.
+- **Console** (`console`, default `true`): `console.log`, `info`, `warn` and
+  `error`, with the level and the message, scrubbed like the web SDK's (likely
+  secrets are replaced, a line is cut at 2048 characters) and at most 500 lines
+  a minute, then one line saying how many were dropped. `debug`, `trace`,
+  `assert`, `table` and `group` are never recorded, nor the SDK's own lines
+  (`Cohorly: ...`, `[cohorly] ...`). Your console still prints everything:
+  the original method always runs, so LogBox keeps working in development.
+
+With `network: false` the SDK does not wrap `fetch` or `XMLHttpRequest` for the
+replay (with `captureExceptions` on, `fetch` stays wrapped for the error
+breadcrumbs, as before). With `console: false` it does not wrap `console`.
+
+Only the JavaScript layer is covered: requests made by native code (native
+modules, image loading, a native HTTP client) and native logs (`os_log`,
+`print`, Logcat) are not recorded. An app that replaces the global `fetch`
+with a native one (for example `expo/fetch`) still has its calls recorded
+through that `fetch`.
+
+### Pause and resume
+
+To keep a stretch of the app out of the recording (a screen you never want
+replayed), without stopping analytics:
+
+```ts
+import { pauseSessionReplay, resumeSessionReplay } from "@cohorly/react-native";
+
+pauseSessionReplay(); // e.g. when the ride starts
+// ...
+resumeSessionReplay(); // when it ends
+```
+
+Both return nothing and never throw.
+
+- **Events go on.** Tracked events, errors and breadcrumbs are sent as usual
+  during the pause, with the same `$session_id`.
+- **Same session.** What was recorded up to the moment of the call is sent to
+  its session first; frames the recorder captured after it are discarded. `resumeSessionReplay()` continues in that session from a full
+  snapshot, and the player shows the gap as an inactive stretch it skips.
+- **Memory only.** The pause is not saved. A new `init()` (for example the app
+  restarted in the middle of the stretch) starts without it, so call
+  `pauseSessionReplay()` again when the app restores that state.
+- **Session rules still apply.** The pause does not freeze the session: after
+  more than 30 min in background (24 h at most) the session rotates when the
+  app returns to the foreground, and `resumeSessionReplay()` then records into
+  the new session.
+- **Minimum duration.** With `remoteConfig` and a `minDurationMs` set, a
+  stretch recorded before the pause that is still shorter than it is dropped
+  when you pause (a recording that ends short sends nothing), and the resumed
+  recording starts counting again.
+- **Activity.** While paused, only tracked events (and screen views) keep the
+  session alive, since no screen changes are recorded. More than 30 min in the
+  foreground without any tracked event rotates the session on the next one.
+- **Errors.** A session recorded on error keeps its buffer only while
+  recording: pausing drops it, an error during the pause sends no replay, and
+  an error after resuming sends only what was recorded after it.
+- **No effect** when replay is off, the session was not drawn for recording,
+  or the call repeats the current state (pausing twice, resuming without a
+  pause). If the quota pause is active when you resume, recording goes on in
+  the mode the quota dictates.
 
 ### Expo and native builds
 

@@ -87,6 +87,7 @@ final class ReplayRecordingPipeline {
     static let maxPendingTouches = 20
 
     let status = ReplayWindowStatus()
+    let keyboard = ReplayKeyboardTracker()
     private let sinks: [ReplayMode: ReplayEventSink]
     /// `ReplayRecorderHost.droppedChunks`, read when each capture is admitted.
     private let droppedChunks: () -> Int
@@ -143,20 +144,25 @@ final class ReplayRecordingPipeline {
                 imagesMaskedSession = nil
             }
         }
-        let events = status.events(for: capture)
+        let snapshot = status.events(for: capture)
+        let full = snapshot.first.map(ReplayEvents.isMeta) ?? false
+        // After the snapshot, in the same group: a full snapshot clears the player's keyboard.
+        let events = snapshot + keyboard.events(capture.keyboard, timestamp: capture.timestamp, afterFull: full)
         guard !events.isEmpty else { return false }
         sink.add(events, sessionId: capture.sessionId, distinctId: capture.distinctId, generation: capture.generation)
-        if let first = events.first, ReplayEvents.isMeta(first) { releasePendingTouches(after: capture) }
+        if full { releasePendingTouches(after: capture) }
         return true
     }
 
-    /// A touch: queued at once when its session has a full snapshot out,
-    /// else kept (the newest `maxPendingTouches`) until that snapshot.
+    /// A touch: queued at once when its session has a full snapshot out, on
+    /// the wireframe under it in the last snapshot sent, else kept (the
+    /// newest `maxPendingTouches`) until that snapshot, which it is then
+    /// resolved against.
     func touch(_ touch: ReplayTouch) {
         guard let sink = sinks[touch.mode] else { return }
         if status.hasFullSnapshot(touch.sessionId) {
             sink.add([ReplayEvents.touch(touch.kind, x: touch.x, y: touch.y, timestamp: touch.timestamp,
-                                         id: status.touchTargetId)],
+                                         id: status.hitTest(x: touch.x, y: touch.y))],
                      sessionId: touch.sessionId, distinctId: touch.distinctId, generation: touch.generation)
             return
         }
@@ -193,10 +199,11 @@ final class ReplayRecordingPipeline {
         sink.discard()
     }
 
-    /// Forgets the buffers, the screen sent and the waiting touches.
+    /// Forgets the buffers, the screen and keyboard sent and the waiting touches.
     func discard() {
         for sink in sinks.values { sink.discard() }
         status.reset()
+        keyboard.reset()
         pendingTouches = []
     }
 
@@ -209,7 +216,7 @@ final class ReplayRecordingPipeline {
             // Never before the snapshot it lands on.
             let event = ReplayEvents.touch(touch.kind, x: touch.x, y: touch.y,
                                            timestamp: max(touch.timestamp, capture.timestamp),
-                                           id: status.touchTargetId)
+                                           id: status.hitTest(x: touch.x, y: touch.y))
             sink.add([event], sessionId: capture.sessionId, distinctId: touch.distinctId, generation: touch.generation)
         }
     }

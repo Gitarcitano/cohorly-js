@@ -63,9 +63,18 @@ export interface SessionReplayOptions {
   onErrorSampleRate?: number;
   /**
    * Extra CSS selector whose text is masked. `[data-cohorly-mask]` is always
-   * masked too.
+   * masked too. Inside a masked element, attributes that carry text
+   * (`data-*`, `title`, `alt`, `aria-label`, `aria-description`,
+   * `placeholder`, `value`, plus `maskAttributes`) are masked the same way,
+   * and `href`/`src`/`srcset` lose their query and fragment.
    */
   maskTextSelector?: string;
+  /**
+   * More attribute names masked inside a masked element, on top of the
+   * defaults (never instead of them). Case-insensitive; a trailing `*` is a
+   * prefix (`"aria-*"`). `class`, `id` and `style` are never masked.
+   */
+  maskAttributes?: string[];
   /**
    * Extra CSS selector of elements never recorded (a placeholder of the same
    * size is). `[data-cohorly-block]` is always blocked too.
@@ -121,7 +130,7 @@ export interface NetworkMessage {
 /** What `redact` gets, and returns (or null to record no headers and no bodies). */
 export interface NetworkEntry {
   method: string;
-  /** Absolute, without query or fragment. */
+  /** Absolute, without query or fragment, after `sanitizeUrl`. */
   url: string;
   /** 0 for a network error. */
   status: number;

@@ -1,6 +1,7 @@
 import { gunzipSync, strFromU8 } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 // No rrweb mock here: the real @rrweb/record 2.2.0 runs through the SDK
 // (session.ts -> replay.ts -> rrweb) on jsdom, and what reaches /replay is
@@ -20,6 +21,7 @@ describe("session replay privacy with the real rrweb", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     vi.stubGlobal("CompressionStream", undefined);
     fetchMock = vi.fn(async () => new Response('{"status":1}', { status: 200 }));

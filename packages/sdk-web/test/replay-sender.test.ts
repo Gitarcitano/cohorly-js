@@ -512,6 +512,30 @@ describe("ReplaySender", () => {
     });
   });
 
+  describe("simple requests (VEL-2470)", () => {
+    it("the regular send carries no preflight header: token and compression go in the query", async () => {
+      vi.stubGlobal("CompressionStream", NodeCompressionStream);
+      const s = sender();
+      s.enqueue([chunk(s, 2)]);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+      expect(calls[0].keepalive).toBe(false);
+      expect(calls[0].url).toBe(`${API_HOST}/replay?token=tok&compression=gzip`);
+      expect(calls[0].headers).toEqual({ "content-type": "text/plain;charset=UTF-8" });
+      expect(calls[0].chunk.events).toHaveLength(2);
+    });
+
+    it("an uncompressed regular send has no compression parameter", async () => {
+      const s = sender();
+      s.enqueue([chunk(s)]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(calls[0].url).toBe(`${API_HOST}/replay?token=tok`);
+      expect(calls[0].headers).toEqual({ "content-type": "text/plain;charset=UTF-8" });
+    });
+  });
+
   describe("retry contract", () => {
     it("400 drops the chunk and moves on", async () => {
       respond = async () => new Response("{}", { status: 400 });

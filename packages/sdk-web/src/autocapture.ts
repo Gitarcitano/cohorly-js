@@ -3,6 +3,7 @@
  * `$mp_rage_click`, `$mp_dead_click`. Never captures input values; element text
  * is only captured when explicitly opted into via `captureTextContent`.
  */
+import { sanitizeUrl } from "./url.js";
 
 export interface AutocaptureConfig {
   clicks?: boolean;
@@ -111,7 +112,10 @@ function clickProps(el: Element, captureText: boolean): Record<string, unknown> 
   if (el.id) props.$el_id = el.id;
   if (tag === "a") {
     const href = (el as HTMLAnchorElement).getAttribute("href");
-    if (href) props.$el_href = href;
+    if (href) {
+      const shown = sanitizeUrl(href);
+      if (shown) props.$el_href = shown;
+    }
   }
   if (captureText && tag !== "input") {
     const text = (el.textContent ?? "").trim();

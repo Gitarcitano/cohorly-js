@@ -1,6 +1,7 @@
 // Adapted from PostHog/posthog-android (MIT): posthog-android/src/main/java/com/posthog/android/replay/internal/ScreenshotScaling.kt
 // and webpBase64 from posthog-android/src/main/java/com/posthog/android/internal/PostHogAndroidUtils.kt
-// Changed: package; the data: prefix is part of the result; WEBP_LOSSY on API 30+.
+// Changed: package; the data: prefix is part of the result; WEBP_LOSSY on API 30+; drawn through
+// drawInto.
 
 package com.cohorly.android.replay.internal
 
@@ -42,15 +43,35 @@ internal fun twoStageCopySize(
     return minOf(sourceWidth, 2 * targetWidth) to minOf(sourceHeight, 2 * targetHeight)
 }
 
+/**
+ * Runs [block] with a [Canvas] that draws into this bitmap, then detaches the
+ * canvas from it, even when [block] throws. A canvas keeps a reference to its
+ * bitmap's pixels until the garbage collector finalizes it, and
+ * [Bitmap.recycle] does not free pixels still referenced: a canvas left
+ * attached keeps a recycled bitmap's memory in the native heap, which a
+ * screenshot per second piled up to about 90 MB (VEL-2242). Every canvas over
+ * a bitmap of the recorder goes through here.
+ */
+internal inline fun <T> Bitmap.drawInto(block: (Canvas) -> T): T {
+    val canvas = Canvas(this)
+    try {
+        return block(canvas)
+    } finally {
+        canvas.setBitmap(null)
+    }
+}
+
 internal fun Bitmap.downscaleFiltered(targetWidth: Int, targetHeight: Int): Bitmap {
     val target = Bitmap.createBitmap(targetWidth, targetHeight, config ?: Bitmap.Config.ARGB_8888)
     try {
-        Canvas(target).drawBitmap(
-            this,
-            Rect(0, 0, width, height),
-            Rect(0, 0, targetWidth, targetHeight),
-            Paint(Paint.FILTER_BITMAP_FLAG),
-        )
+        target.drawInto {
+            it.drawBitmap(
+                this,
+                Rect(0, 0, width, height),
+                Rect(0, 0, targetWidth, targetHeight),
+                Paint(Paint.FILTER_BITMAP_FLAG),
+            )
+        }
         return target
     } catch (e: Throwable) {
         target.recycle()

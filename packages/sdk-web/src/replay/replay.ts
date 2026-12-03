@@ -36,9 +36,11 @@
  */
 import { CONSOLE_LEVELS, observeConsole } from "../console.js";
 import { absoluteWithoutQuery, observeNetwork, sdkRequestMatcher } from "../network.js";
+import { sanitizeUrl } from "../url.js";
 import { canvasBudgetFull, canvasFilter } from "./canvas.js";
 import { CONSOLE_TAG, consoleRecorder } from "./console-record.js";
 import { iframeBridge } from "./iframes.js";
+import { maskAttributesPlugin } from "./mask-attributes.js";
 import { networkRecorder } from "./network-record.js";
 import type { ChunkMode, ReplayChunk } from "./sender.js";
 import { MAX_CHUNK_BYTES, MAX_OUTBOX_BYTES, ReplaySender } from "./sender.js";
@@ -139,10 +141,44 @@ function combineSelectors(base: string, extra: unknown): string {
     : base;
 }
 
+/** Whether the DOM accepts `selector` (rrweb would throw on every node otherwise). */
+function validSelector(selector: string): boolean {
+  if (typeof document === "undefined") return true;
+  try {
+    document.createDocumentFragment().querySelector(selector);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `[data-cohorly-mask]` plus the app's `maskTextSelector`, checked once: an
+ * invalid app selector falls back to the default alone, for rrweb's text
+ * masking and the attribute plugin alike, so it never unmasks either.
+ */
+export function maskSelectorOf(
+  options: SessionReplayOptions,
+  log?: (...args: unknown[]) => void,
+): string {
+  const combined = combineSelectors(DEFAULT_MASK_SELECTOR, options.maskTextSelector);
+  if (combined === DEFAULT_MASK_SELECTOR || validSelector(combined)) return combined;
+  log?.(
+    "sessionReplay.maskTextSelector is not a valid selector, only [data-cohorly-mask] is masked:",
+    options.maskTextSelector,
+  );
+  return DEFAULT_MASK_SELECTOR;
+}
+
+function blockSelectorOf(options: SessionReplayOptions): string {
+  return combineSelectors(DEFAULT_BLOCK_SELECTOR, options.blockSelector);
+}
+
 /**
  * The rrweb options: every input masked (explicit `maskInputOptions`, since
  * rrweb's `maskAllInputs` leaves hidden inputs out), the Cohorly mask and
- * block selectors always on. No `checkoutEveryNms`: rrweb would take that
+ * block selectors always on, and the attribute masking plugin with the same
+ * mask selector (mask-attributes.ts). No `checkoutEveryNms`: rrweb would take that
  * checkout lazily, right after the event that crossed the interval, so the
  * buffer cut at that checkout would lose the event that caused an error. The
  * SDK times the checkouts instead.
@@ -153,13 +189,23 @@ function combineSelectors(base: string, extra: unknown): string {
  */
 export function recordOptions(
   options: SessionReplayOptions,
-  { canvas: withCanvas = true }: { canvas?: boolean } = {},
+  {
+    canvas: withCanvas = true,
+    log,
+  }: { canvas?: boolean; log?: (...args: unknown[]) => void } = {},
 ): Record<string, unknown> {
   const canvas = withCanvas ? canvasSettings(options.canvas) : null;
+  const maskTextSelector = maskSelectorOf(options, log);
   return {
     maskInputOptions: { ...MASK_INPUT_OPTIONS },
-    maskTextSelector: combineSelectors(DEFAULT_MASK_SELECTOR, options.maskTextSelector),
-    blockSelector: combineSelectors(DEFAULT_BLOCK_SELECTOR, options.blockSelector),
+    maskTextSelector,
+    blockSelector: blockSelectorOf(options),
+    plugins: [
+      maskAttributesPlugin({
+        maskSelector: maskTextSelector,
+        maskAttributes: options.maskAttributes,
+      }),
+    ],
     // A numeric sampling.canvas is rrweb's per-frame mode; the default PNG
     // would make every snapshot's canvases huge.
     ...(canvas
@@ -304,7 +350,10 @@ export function startRecording(
   /** Cross-origin iframes recorded in place; null without `allowedIframeOrigins` or in a child frame. */
   const iframes = iframeBridge({
     origins: options.allowedIframeOrigins,
-    blockSelector: recordOptions(options).blockSelector as string,
+    blockSelector: blockSelectorOf(options),
+    // The same selector rrweb and the plugin get (an invalid one is logged by recordOptions, not twice).
+    maskSelector: maskSelectorOf(options),
+    maskAttributes: options.maskAttributes,
     // An interaction inside an iframe while the recorder sleeps after an idle expiry wakes it like one here.
     onChildEvent: (event) => {
       if (wakeArmed && isInteraction(event as RrwebEvent)) onWake();
@@ -509,10 +558,10 @@ export function startRecording(
     if (raw.type === FULL_SNAPSHOT || isAttachIframe(raw)) iframes?.guard();
     let event = raw;
     if (event.type === META) {
-      // The page URL never carries its query or fragment.
+      // The page URL never carries its query or fragment, and goes through sanitizeUrl.
       const data = event.data as { href?: unknown } | undefined;
       if (typeof data?.href === "string") {
-        event = { ...event, data: { ...data, href: strippedUrl(data.href) } };
+        event = { ...event, data: { ...data, href: sanitizeUrl(strippedUrl(data.href)) } };
       }
     }
     const interaction = isInteraction(event);
@@ -653,7 +702,7 @@ export function startRecording(
         // Before record(): its message filter must run ahead of rrweb's listener.
         iframes?.attach();
         const stop = mod.record({
-          ...recordOptions(options, { canvas }),
+          ...recordOptions(options, { canvas, log: ctx.log }),
           ...(iframes ? { recordCrossOriginIframes: true } : {}),
           emit,
         });

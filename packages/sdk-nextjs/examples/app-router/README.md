@@ -1,6 +1,6 @@
 # @cohorly/nextjs - App Router error tracking example
 
-A minimal Next.js 15 App Router app that captures server-side errors with
+A minimal Next.js 15 or 16 App Router app that captures server-side errors with
 `onRequestError` and client-side errors with `CohorlyErrorBoundary` and
 `global-error.tsx`. It is not a workspace package: copy it into a Next.js app.
 

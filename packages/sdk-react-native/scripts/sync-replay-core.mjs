@@ -20,6 +20,7 @@ export const IOS_REPLAY_FILES = [
   "ReplayCaptureScheduler.swift",
   "ReplayEvents.swift",
   "ReplayImageRenderer.swift",
+  "ReplayKeyboard.swift",
   "ReplayLifecycle.swift",
   "ReplayMasking.swift",
   "ReplayMethodSwizzler.swift",

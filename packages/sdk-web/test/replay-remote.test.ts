@@ -4,6 +4,7 @@ import type { SessionReplayOptions, TrackedEvent } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
 import type { ReplayController, ReplayModule } from "../src/replay/session.js";
 import { startSessionReplay } from "../src/replay/session.js";
+import { clearAllCookies } from "./cookies.js";
 
 // The remote settings path of session.ts (VEL-2185), with replay.ts stubbed:
 // what is decided, when, and whether the recorder would load.
@@ -86,6 +87,7 @@ describe("session replay with remoteConfig", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     replay.startRecording.mockClear();
     vi.spyOn(Math, "random").mockReturnValue(0);

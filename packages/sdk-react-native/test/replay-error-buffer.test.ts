@@ -32,6 +32,54 @@ describe("ErrorBuffer", () => {
     expect(b.dirtySinceCheckout).toBe(true);
   });
 
+  it("sends again when a snapshot's keyboard differs from the previous snapshot's, closed included", () => {
+    const { b, clock, push } = buffer();
+    const snapshot = (at: number, kb: "open" | "closed" | "none") => {
+      push(meta(at));
+      push(full(at));
+      if (kb !== "none") push(keyboard(at, kb === "open"));
+    };
+    snapshot(T0, "open");
+    expect(b.cut().kind).toBe("events");
+
+    clock.now = T0 + 10_000;
+    snapshot(clock.now, "open");
+    expect(b.cut().kind).toBe("nothing");
+
+    clock.now = T0 + 20_000;
+    snapshot(clock.now, "closed");
+    expect(b.cut().kind).toBe("events");
+
+    clock.now = T0 + 30_000;
+    snapshot(clock.now, "none");
+    expect(b.cut().kind).toBe("nothing");
+
+    clock.now = T0 + 40_000;
+    snapshot(clock.now, "open");
+    expect(b.cut().kind).toBe("events");
+
+    clock.now = T0 + 50_000;
+    snapshot(clock.now, "none");
+    expect(b.cut().kind).toBe("events");
+
+    // Closed then open again with no send in between is still news.
+    clock.now = T0 + 60_000;
+    snapshot(clock.now, "none");
+    clock.now = T0 + 70_000;
+    snapshot(clock.now, "open");
+    expect(b.cut().kind).toBe("events");
+
+    // Another height is another keyboard.
+    clock.now = T0 + 80_000;
+    snapshot(clock.now, "open");
+    expect(b.cut().kind).toBe("nothing");
+    clock.now = T0 + 90_000;
+    push(meta(clock.now));
+    push(full(clock.now));
+    push({ type: 5, timestamp: clock.now, data: { tag: "keyboard", payload: { open: true, height: 260 } } });
+    expect(b.cut().kind).toBe("events");
+  });
+
   it("treats a keyboard that does not share its full snapshot's timestamp as activity", () => {
     const { b, push } = buffer();
     push(meta(T0));

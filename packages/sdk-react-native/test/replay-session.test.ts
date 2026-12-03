@@ -13,7 +13,7 @@ import { CohorlyClient } from "../src/client.js";
 import { buildNativeCrashConfig } from "../src/exceptions/native-crashes.js";
 import { drawSession, replaySettings } from "../src/replay/options.js";
 import type { ReplayController } from "../src/replay/replay.js";
-import { ReplaySessionStore, replayStorageKey } from "../src/replay/session.js";
+import { ReplaySessionStore, replayStorageKey, SEQ_RELAUNCH_MARGIN } from "../src/replay/session.js";
 import type { CohorlyOptions } from "../src/types.js";
 import { FakeStorage } from "./helpers.js";
 import {
@@ -121,17 +121,34 @@ async function makeClient(options: Partial<CohorlyOptions> = {}) {
 }
 
 describe("replay options", () => {
-  it("clamps rates to 0..1, counts anything that is not a finite number as 0, and defaults mode and masking", () => {
+  it("clamps rates to 0..1, counts anything that is not a finite number as 0, and defaults mode, masking, network and console", () => {
     expect(replaySettings({ sampleRate: 1.5, onErrorSampleRate: -2 })).toEqual({
       sampleRate: 1,
       onErrorSampleRate: 0,
       mode: "screenshot",
       maskAllImages: true,
       remoteConfig: false,
+      network: true,
+      console: true,
     });
     expect(
-      replaySettings({ sampleRate: Number.NaN, onErrorSampleRate: 0.25, mode: "wireframe", maskAllImages: false }),
-    ).toEqual({ sampleRate: 0, onErrorSampleRate: 0.25, mode: "wireframe", maskAllImages: false, remoteConfig: false });
+      replaySettings({
+        sampleRate: Number.NaN,
+        onErrorSampleRate: 0.25,
+        mode: "wireframe",
+        maskAllImages: false,
+        network: false,
+        console: false,
+      }),
+    ).toEqual({
+      sampleRate: 0,
+      onErrorSampleRate: 0.25,
+      mode: "wireframe",
+      maskAllImages: false,
+      remoteConfig: false,
+      network: false,
+      console: false,
+    });
     expect(replaySettings({ sampleRate: "0.5" as any, mode: "video" as any })).toBeNull();
     expect(replaySettings({ sampleRate: 0, onErrorSampleRate: 0 })).toBeNull();
     expect(replaySettings(undefined)).toBeNull();
@@ -298,7 +315,7 @@ describe("ReplaySessionStore", () => {
     const store = new ReplaySessionStore({ storage, key, draw, now: () => Date.now() });
     expect(await store.load()).toMatchObject({ to: "stored-session" });
     expect(draw).not.toHaveBeenCalled();
-    expect(store.last()).toMatchObject({ id: "stored-session", draw: "session", seq: 3 });
+    expect(store.last()).toMatchObject({ id: "stored-session", draw: "session", seq: 3 + SEQ_RELAUNCH_MARGIN });
 
     const fresh = new ReplaySessionStore({ storage: new FakeStorage(), key, draw, now: () => Date.now() });
     expect(draw).not.toHaveBeenCalled();
@@ -504,13 +521,113 @@ describe("seq reservation", () => {
     await expect(store.persisted()).resolves.toBeUndefined();
   });
 
-  it("a write that fails still counts as done: the in-memory session goes on", async () => {
+  it("a write that fails counts as done only while the seqs handed out stay within the margin of the stored one", async () => {
     const storage = new FakeStorage();
     const store = new ReplaySessionStore({ storage, key: KEY, draw: () => "session", now: () => Date.now() });
     await store.load();
-    vi.spyOn(storage, "setItem").mockRejectedValue(new Error("full"));
-    expect(store.takeSeq(store.last().id)).toBe(0);
+    await store.persisted();
+    const id = store.last().id;
+    const write = storage.setItem.bind(storage);
+    const setItem = vi.spyOn(storage, "setItem").mockRejectedValue(new Error("full"));
+    // Stored seq 0 gets no margin at relaunch: the first seq waits for a write that lands.
+    expect(store.takeSeq(id)).toBe(0);
+    await expect(Promise.all([store.persisted(), advance(5000)])).rejects.toThrow();
+    setItem.mockImplementation(write);
+    await store.persisted();
+    expect(storedSeq(storage)).toBe(1);
+    setItem.mockRejectedValue(new Error("full"));
+    for (let seq = 1; seq <= SEQ_RELAUNCH_MARGIN; seq++) {
+      expect(store.takeSeq(id)).toBe(seq);
+      await expect(store.persisted()).resolves.toBeUndefined();
+    }
+    // One more would put a seq at the stored one plus the margin: a relaunch could hand it out again.
+    expect(store.takeSeq(id)).toBe(SEQ_RELAUNCH_MARGIN + 1);
+    const outcome = vi.fn();
+    store.persisted().then(
+      () => outcome("persisted"),
+      () => outcome("timeout"),
+    );
+    await advance(5000);
+    expect(outcome).toHaveBeenCalledWith("timeout");
+    expect(storedSeq(storage)).toBe(1);
+
+    // Storage works again: the retry writes the record and the margin starts over from it.
+    setItem.mockRestore();
     await expect(store.persisted()).resolves.toBeUndefined();
-    expect(store.takeSeq(store.last().id)).toBe(1);
+    expect(storedSeq(storage)).toBe(SEQ_RELAUNCH_MARGIN + 2);
+    setItem.mockRejectedValue(new Error("full"));
+    expect(store.takeSeq(id)).toBe(SEQ_RELAUNCH_MARGIN + 2);
+    await expect(store.persisted()).resolves.toBeUndefined();
+  });
+
+  it("a relaunched session's first seq waits for a write that lands: the stored one is a whole margin behind it", async () => {
+    const storage = new FakeStorage();
+    storage.store.set(KEY, storedRecord({ id: "s1", startedAt: T0, lastActivity: T0, seq: 5 }));
+    const store = new ReplaySessionStore({ storage, key: KEY, draw: () => "none", now: () => Date.now() });
+    vi.spyOn(storage, "setItem").mockRejectedValue(new Error("full"));
+    await store.load();
+    expect(store.takeSeq("s1")).toBe(5 + SEQ_RELAUNCH_MARGIN);
+    await expect(Promise.all([store.persisted(), advance(5000)])).rejects.toThrow();
+  });
+
+  it("after a rotation, a failed write counts as done only while the chunks of the session storage holds stay within the margin", async () => {
+    const storage = new FakeStorage();
+    const store = new ReplaySessionStore({ storage, key: KEY, draw: () => "session", now: () => Date.now() });
+    await store.load();
+    await store.persisted();
+    const old = store.last().id;
+    const setItem = vi.spyOn(storage, "setItem").mockRejectedValue(new Error("full"));
+    store.rotate();
+    // Nothing taken for the stored session: the new one goes on.
+    await expect(store.persisted()).resolves.toBeUndefined();
+    // Its last chunk, taken after the rotation, would reuse seq 0 at a relaunch (no margin for 0).
+    expect(store.takeSeq(old)).toBe(0);
+    store.takeSeq(store.last().id);
+    await expect(Promise.all([store.persisted(), advance(5000)])).rejects.toThrow();
+    setItem.mockRestore();
+  });
+
+  it("storage that never held a session keeps the upload going: a relaunch would start a new session", async () => {
+    const storage = new FakeStorage();
+    vi.spyOn(storage, "setItem").mockRejectedValue(new Error("broken"));
+    const store = new ReplaySessionStore({ storage, key: KEY, draw: () => "session", now: () => Date.now() });
+    await store.load();
+    const id = store.last().id;
+    for (let seq = 0; seq <= SEQ_RELAUNCH_MARGIN + 1; seq++) {
+      expect(store.takeSeq(id)).toBe(seq);
+      await expect(store.persisted()).resolves.toBeUndefined();
+    }
+  });
+
+  it("a relaunch moves the seq of an adopted session past the margin, so no chunk reuses a seq the stored one lagged behind", async () => {
+    const storage = new FakeStorage();
+    const first = new ReplaySessionStore({ storage, key: KEY, draw: () => "session", now: () => Date.now() });
+    await first.load();
+    await first.persisted();
+    const id = first.last().id;
+    const sent = [first.takeSeq(id)];
+    await first.persisted();
+    vi.spyOn(storage, "setItem").mockRejectedValue(new Error("full"));
+    sent.push(first.takeSeq(id), first.takeSeq(id), first.takeSeq(id));
+    await first.persisted();
+    vi.restoreAllMocks();
+    expect(storedSeq(storage)).toBe(1); // behind the chunks sent after it
+
+    const relaunched = new ReplaySessionStore({ storage, key: KEY, draw: () => "none", now: () => Date.now() });
+    await relaunched.load();
+    expect(relaunched.last().id).toBe(id);
+    const next = relaunched.takeSeq(id);
+    expect(sent).not.toContain(next);
+    expect(next).toBe(1 + SEQ_RELAUNCH_MARGIN);
+  });
+
+  it("a relaunch keeps seq 0 of an adopted session that sent nothing", async () => {
+    const storage = new FakeStorage();
+    const first = new ReplaySessionStore({ storage, key: KEY, draw: () => "session", now: () => Date.now() });
+    await first.load();
+    await first.persisted();
+    const relaunched = new ReplaySessionStore({ storage, key: KEY, draw: () => "none", now: () => Date.now() });
+    await relaunched.load();
+    expect(relaunched.last()).toMatchObject({ id: first.last().id, seq: 0 });
   });
 });

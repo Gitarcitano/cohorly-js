@@ -3,9 +3,11 @@
  * handler (`ErrorUtils`), Hermes' unhandled promise rejection tracker, and
  * automatic breadcrumbs for AppState changes and failed fetches. Never
  * records request or response bodies, headers, query strings or fragments.
+ * A failed fetch's URL goes through the app's `sanitizeUrl`, when set.
  */
 import type { BreadcrumbInput } from "@cohorly/core";
 import { isErrorLike, stringifyValue } from "@cohorly/core";
+import { observeNetwork, safely, sdkRequestMatcher, withoutQuery } from "../network.js";
 import type { AppStateLike } from "../types.js";
 
 /**
@@ -13,9 +15,6 @@ import type { AppStateLike } from "../types.js";
  * handing the error to the previous handler, which usually kills the app.
  */
 export const FATAL_PERSIST_TIMEOUT_MS = 1500;
-
-/** Paths under apiHost the SDK itself calls; never recorded as fetch breadcrumbs. */
-const SDK_ENDPOINTS = ["/track", "/engage", "/alias", "/flags/evaluate"];
 
 type GlobalHandler = (error: unknown, isFatal?: boolean) => void;
 
@@ -44,15 +43,8 @@ export interface ExceptionCaptureHooks {
   addBreadcrumb(crumb: BreadcrumbInput): void;
   apiHost: string;
   appState: AppStateLike | undefined;
-}
-
-/** The SDK's handlers must never throw into the app. */
-function safely(fn: () => void): void {
-  try {
-    fn();
-  } catch {
-    // swallowed on purpose: a failure here must not break the app
-  }
+  /** The app's `sanitizeUrl` (built with `urlSanitizer`); absent = URLs unchanged. */
+  sanitizeUrl?: (url: string) => string;
 }
 
 function isDev(): boolean {
@@ -86,33 +78,6 @@ function warnUnhandledRejection(id: number, rejection: unknown): void {
     `Possible Unhandled Promise Rejection (id: ${id}):\n${message}\n${stack ?? ""}`,
   );
 }
-
-/** String slicing, not `new URL()`: React Native's URL polyfill has no `pathname` on older versions. */
-function withoutQuery(url: string): string {
-  return url.split(/[?#]/)[0];
-}
-
-/** A URL string, a Request (`url`) or a URL object (`href`). */
-function requestUrl(input: unknown): string | undefined {
-  if (typeof input === "string") return input;
-  const candidate = input as { url?: unknown; href?: unknown } | null;
-  const url = candidate?.url ?? candidate?.href;
-  return typeof url === "string" ? url : undefined;
-}
-
-function requestMethod(input: unknown, init: unknown): string {
-  const fromInit = (init as { method?: unknown } | null | undefined)?.method;
-  const fromRequest = (input as { method?: unknown } | null | undefined)?.method;
-  const method =
-    typeof fromInit === "string"
-      ? fromInit
-      : typeof fromRequest === "string"
-        ? fromRequest
-        : "GET";
-  return method.toUpperCase();
-}
-
-type AnyFunction = (this: unknown, ...args: unknown[]) => unknown;
 
 /**
  * The Hermes tracker cannot be removed, only replaced, so one tracker is
@@ -217,12 +182,12 @@ export function setupExceptionCapture(hooks: ExceptionCaptureHooks): () => void 
     cleanups.push(() => subscription?.remove?.());
   });
 
-  // Only the SDK's own endpoints: the app may talk to the same host.
-  const sdkBase = withoutQuery(hooks.apiHost).replace(/\/+$/, "");
-  const isSdkRequest = (url: string) =>
-    SDK_ENDPOINTS.some((endpoint) => withoutQuery(url) === `${sdkBase}${endpoint}`);
+  // Only the SDK's own endpoints: the app may talk to the same host. Fetch
+  // only (no XHR), through the network observer shared with session replay.
+  const isSdkRequest = sdkRequestMatcher(hooks.apiHost);
   const recordFetch = (method: string, url: string, status: number | undefined) => {
-    const shown = withoutQuery(url);
+    const stripped = withoutQuery(url);
+    const shown = hooks.sanitizeUrl ? hooks.sanitizeUrl(stripped) : stripped;
     crumb({
       category: "fetch",
       level: status === undefined || status >= 500 ? "error" : "warning",
@@ -230,43 +195,14 @@ export function setupExceptionCapture(hooks: ExceptionCaptureHooks): () => void 
       data: { method, url: shown, ...(status !== undefined ? { status_code: status } : {}) },
     });
   };
-  const original = g.fetch;
-  if (typeof original === "function") {
-    const wrapped = function patchedFetch(this: unknown, ...args: unknown[]) {
-      const result = (original as AnyFunction).apply(this, args);
-      if (!active) return result;
-      let url: string | undefined;
-      let method = "GET";
-      try {
-        url = requestUrl(args[0]);
-        if (url === undefined || isSdkRequest(url)) return result;
-        method = requestMethod(args[0], args[1]);
-      } catch {
-        return result;
-      }
-      const pending = result as Promise<{ status?: unknown }> | undefined;
-      if (typeof pending?.then !== "function") return result;
-      const shownUrl = url;
-      // Settles exactly like the original: same response, same rejection.
-      return pending.then(
-        (response) => {
-          safely(() => {
-            const status = response?.status;
-            if (typeof status === "number" && status >= 400) recordFetch(method, shownUrl, status);
-          });
-          return response;
-        },
-        (err: unknown) => {
-          safely(() => recordFetch(method, shownUrl, undefined));
-          throw err;
-        },
-      );
-    };
-    g.fetch = wrapped;
-    cleanups.push(() => {
-      if (g.fetch === wrapped) g.fetch = original;
-    });
-  }
+  cleanups.push(
+    observeNetwork({
+      wants: (url) => active && !isSdkRequest(url),
+      done: ({ method, url, status, failed }) => {
+        if (failed || (status !== undefined && status >= 400)) recordFetch(method, url, failed ? undefined : status);
+      },
+    }),
+  );
 
   const teardown = () => {
     if (!active) return;

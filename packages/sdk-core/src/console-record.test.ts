@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConsolePayload } from "../src/replay/console-record.js";
-import { consoleRecorder, formatConsoleMessage } from "../src/replay/console-record.js";
+import type { ConsolePayload } from "./console-record.js";
+import { consoleRecorder, formatConsoleMessage } from "./console-record.js";
 
 const T0 = Date.UTC(2026, 10, 18, 9, 0, 0);
 
@@ -206,6 +206,14 @@ describe("consoleRecorder", () => {
     recorder.line("warn", ["[cohorly]", "session replay could not load"]);
     recorder.line("log", ["see [cohorly]"]);
     expect(added).toEqual([{ level: "log", message: "see [cohorly]" }]);
+  });
+
+  it("skips the prefixes an SDK names as its own instead of the web's", () => {
+    const recorder = consoleRecorder({ ...sink, sdkPrefixes: ["Cohorly:", "[cohorly]"] });
+    recorder.line("warn", ["Cohorly: session replay is off"]);
+    recorder.line("warn", ["[cohorly]", "sanitizeUrl threw"]);
+    recorder.line("log", ["Cohorly"]);
+    expect(added).toEqual([{ level: "log", message: "Cohorly" }]);
   });
 
   it("does not write a console call made while it writes a line", () => {

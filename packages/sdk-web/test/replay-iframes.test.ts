@@ -1,26 +1,56 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionReplayOptions } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 // Parent side of cross-origin iframe recording (VEL-2152). A stand-in for
 // @rrweb/record keeps rrweb's emit order (Meta + FullSnapshot on start and on
 // takeFullSnapshot) and, like rrweb's IframeManager, a `message` listener
-// added by record() that emits what a child relays; replay-rrweb.test.ts runs
-// the real rrweb.
+// added by record() (so after the SDK's capturing filter) that reads
+// `message.data.event` of the same MessageEvent, turns a child's FullSnapshot
+// into the attach mutation and drops its Meta, then emits through the
+// plugins' eventProcessor (rrweb's wrappedEmit), with a mirror that knows no
+// node of the frame; replay-rrweb.test.ts runs the real rrweb.
+type Plugin = { getMirror?: (m: unknown) => void; eventProcessor?: (e: unknown) => unknown };
 const rr = vi.hoisted(() => {
-  const state = { emit: null as null | ((e: unknown) => void), snapshots: 0 };
+  const state = {
+    emit: null as null | ((e: unknown) => void),
+    snapshots: 0,
+    plugins: [] as Plugin[],
+    /** Runs inside the relay listener before the child's event, like rrweb's wrappedEmit flushing the parent's buffers. */
+    duringRelay: null as null | (() => void),
+  };
+  const emitThroughPlugins = (event: unknown) => {
+    let out = event;
+    for (const plugin of state.plugins) out = plugin.eventProcessor?.(out) ?? out;
+    state.emit?.(out);
+  };
   const snapshot = () => {
     state.emit?.({ type: 4, timestamp: Date.now(), data: { href: location.href } });
     state.emit?.({ type: 2, timestamp: Date.now(), data: { node: {} } });
     state.snapshots += 1;
   };
   const relayed = (message: MessageEvent) => {
-    const data = message.data as { type?: unknown; event?: { type?: unknown } } | null;
-    if (data?.type === "rrweb" && typeof data.event?.type === "number") state.emit?.(data.event);
+    const data = message.data as { type?: unknown; event?: { type?: unknown; timestamp?: number; data?: { node?: unknown } } } | null;
+    if (data?.type !== "rrweb" || typeof data.event?.type !== "number") return;
+    const e = data.event;
+    if (e.type === 4) return;
+    state.duringRelay?.();
+    emitThroughPlugins(
+      e.type === 2
+        ? {
+            type: 3,
+            timestamp: e.timestamp,
+            data: { source: 0, adds: [{ parentId: 1, nextId: null, node: e.data?.node }], removes: [], texts: [], attributes: [], isAttachIframe: true },
+          }
+        : e,
+    );
   };
   const record = Object.assign(
-    vi.fn((options: { emit: (e: unknown) => void }) => {
+    vi.fn((options: { emit: (e: unknown) => void; plugins?: Plugin[] }) => {
       state.emit = options.emit;
+      state.plugins = options.plugins ?? [];
+      for (const plugin of state.plugins) plugin.getMirror?.({ nodeMirror: { getNode: () => null } });
       window.addEventListener("message", relayed);
       snapshot();
       return () => {
@@ -30,7 +60,7 @@ const rr = vi.hoisted(() => {
     }),
     { takeFullSnapshot: () => snapshot() },
   );
-  return { state, record };
+  return { state, record, emitThroughPlugins };
 });
 vi.mock("@rrweb/record", () => ({ record: rr.record }));
 
@@ -87,9 +117,9 @@ describe("session replay of cross-origin iframes (parent)", () => {
   const frame = (id: string) => document.getElementById(id) as HTMLIFrameElement;
   const win = (id: string) => frame(id).contentWindow as Window;
 
-  function start(sessionReplay: SessionReplayOptions, debug = false) {
+  function start(sessionReplay: SessionReplayOptions, debug = false, sanitizeUrl?: (url: string) => string) {
     stubFrames();
-    init({ apiHost: API_HOST, token: "tok", loadFeatureFlags: false, flushIntervalMs: 0, debug, sessionReplay });
+    init({ apiHost: API_HOST, token: "tok", loadFeatureFlags: false, flushIntervalMs: 0, debug, sessionReplay, ...(sanitizeUrl ? { sanitizeUrl } : {}) });
   }
 
   async function recording(times = 1) {
@@ -118,9 +148,11 @@ describe("session replay of cross-origin iframes (parent)", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     rr.record.mockClear();
     rr.state.snapshots = 0;
+    rr.state.duringRelay = null;
     posted = [];
     vi.spyOn(Math, "random").mockReturnValue(0);
     vi.stubGlobal("CompressionStream", undefined);
@@ -322,6 +354,143 @@ describe("session replay of cross-origin iframes (parent)", () => {
     posted = [];
     window.dispatchEvent(readyMessage(PAY, win("a")));
     expect(posted).toEqual([]);
+  });
+
+  it("a masked container around the <iframe> masks what that frame relays, decided on each event (VEL-2473)", async () => {
+    await setup('<div data-cohorly-mask><iframe id="a"></iframe></div><iframe id="b"></iframe>');
+    start({ sampleRate: 1, allowedIframeOrigins: [PAY] });
+    await recording();
+    const typed = (value: string) => ({
+      type: 3,
+      timestamp: Date.now(),
+      data: { source: 0, adds: [], removes: [], texts: [{ id: 7, value }], attributes: [] },
+    });
+    window.dispatchEvent(rrwebMessage(PAY, win("a"), typed("Fulano")));
+    window.dispatchEvent(rrwebMessage(PAY, win("b"), typed("Beltrano")));
+    frame("b").setAttribute("data-cohorly-mask", "");
+    window.dispatchEvent(rrwebMessage(PAY, win("b"), typed("Ciclano")));
+    await vi.advanceTimersByTimeAsync(5000);
+
+    const values = sentChunks()
+      .flatMap((c) => c.events)
+      .flatMap((e) => (e.data.texts as { value: string }[] | undefined) ?? [])
+      .map((t) => t.value);
+    expect(values).toEqual(["******", "Beltrano", "*******"]);
+  });
+
+  /** Every event the recorder emitted, from the chunks the SDK sent. */
+  const sentEvents = () => sentChunks().flatMap((c) => c.events);
+
+  it("the frame's mask never reaches a parent event rrweb emits in the same dispatch (VEL-2473)", async () => {
+    await setup('<div data-cohorly-mask><iframe id="a"></iframe></div>');
+    start({ sampleRate: 1, allowedIframeOrigins: [PAY] });
+    await recording();
+    // The parent's own mutation, flushed by rrweb's wrappedEmit while it handles the frame's message.
+    rr.state.duringRelay = () =>
+      rr.emitThroughPlugins({
+        type: 3,
+        timestamp: Date.now(),
+        data: { source: 0, adds: [], removes: [], texts: [{ id: 1, value: "Parent text" }], attributes: [{ id: 1, attributes: { title: "Parent title" } }] },
+      });
+    window.dispatchEvent(
+      rrwebMessage(PAY, win("a"), {
+        type: 3,
+        timestamp: Date.now(),
+        data: { source: 0, adds: [], removes: [], texts: [{ id: 7, value: "Fulano" }], attributes: [{ id: 7, attributes: { title: "Fulano" } }] },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+
+    const texts = sentEvents().flatMap((e) => (e.data.texts as { value: string }[] | undefined) ?? []);
+    expect(texts.map((t) => t.value)).toEqual(["Parent text", "******"]);
+    const titles = sentEvents().flatMap((e) => (e.data.attributes as { attributes: { title: string } }[] | undefined) ?? []);
+    expect(titles.map((a) => a.attributes.title)).toEqual(["Parent title", "******"]);
+  });
+
+  it("a frame outside every mask arrives as its SDK sent it, even when the parent's sanitizeUrl rewrites URLs (VEL-2473)", async () => {
+    await setup('<iframe id="a"></iframe>');
+    start({ sampleRate: 1, allowedIframeOrigins: [PAY] }, false, (url) => url.replace(/u-\d+/g, ":id"));
+    await recording();
+    const child = () => ({
+      type: 3,
+      timestamp: T0,
+      data: {
+        source: 0,
+        removes: [],
+        adds: [{ parentId: 7, nextId: null, node: { type: 2, id: 8, tagName: "img", attributes: { src: "https://cdn.example.com/u-1.png?s=1", style: "background:url(https://cdn.example.com/u-2.png)" }, childNodes: [] } }],
+        texts: [{ id: 9, value: "@import 'https://cdn.example.com/u-3.css';" }],
+        attributes: [{ id: 7, attributes: { href: "https://app.example.com/u-4?x=1" } }],
+      },
+    });
+    const css = () => ({ type: 3, timestamp: T0, data: { source: 8, id: 9, adds: [{ rule: ".a{background:url(https://cdn.example.com/u-5.png)}", index: 0 }] } });
+    window.dispatchEvent(rrwebMessage(PAY, win("a"), child()));
+    window.dispatchEvent(rrwebMessage(PAY, win("a"), css()));
+    await vi.advanceTimersByTimeAsync(5000);
+
+    const relayed = sentEvents().filter((e) => e.data.source === 0 || e.data.source === 8);
+    expect(relayed.map((e) => e.data)).toEqual([child().data, css().data]);
+  });
+
+  it("a frame inside the mask reaches rrweb masked: its snapshot, text, attributes and inputs (VEL-2473)", async () => {
+    await setup('<div data-cohorly-mask><iframe id="a"></iframe></div>');
+    start({ sampleRate: 1, allowedIframeOrigins: [PAY] });
+    await recording();
+    const read: unknown[] = [];
+    const rrwebListener = (event: MessageEvent) => read.push(JSON.parse(JSON.stringify((event.data as { event: unknown }).event)));
+    window.addEventListener("message", rrwebListener);
+    window.dispatchEvent(
+      rrwebMessage(PAY, win("a"), {
+        type: 2,
+        timestamp: T0,
+        data: {
+          node: {
+            type: 0,
+            id: 1,
+            childNodes: [
+              { type: 2, id: 2, tagName: "style", attributes: {}, childNodes: [{ type: 3, id: 3, textContent: ".a{color:red;background:url(https://cdn.example.com/u-1.png?s=1)}" }] },
+              { type: 2, id: 4, tagName: "p", attributes: { title: "Fulano" }, childNodes: [{ type: 3, id: 5, textContent: "Fulano" }] },
+            ],
+          },
+        },
+      }),
+    );
+    window.dispatchEvent(rrwebMessage(PAY, win("a"), { type: 3, timestamp: T0, data: { source: 5, id: 6, text: "4111", isChecked: false } }));
+    window.removeEventListener("message", rrwebListener);
+
+    expect(JSON.stringify(read)).not.toMatch(/Fulano|4111|s=1/);
+    expect(JSON.stringify(read)).toContain('.a{color:red;background:url(\\"https://cdn.example.com/u-1.png\\")}');
+  });
+
+  it("finds an <iframe> inside an open shadow root: asked, heard and masked by its host's mask; blocked by its host's block", async () => {
+    await setup('<div id="masked-host" data-cohorly-mask></div><div id="blocked-host" data-cohorly-block></div>');
+    /** An <iframe> in `host`'s shadow root, standing in a real window (jsdom gives one there none). */
+    const shadowFrame = (hostId: string, id: string): Window => {
+      const spare = document.createElement("iframe");
+      document.body.append(spare);
+      const childWindow = spare.contentWindow as Window;
+      spare.remove();
+      childWindow.postMessage = ((message: { op: string }, target: string) => {
+        posted.push(`${id}:${message.op}@${target}`);
+      }) as unknown as Window["postMessage"];
+      const host = document.getElementById(hostId) as HTMLElement;
+      const inShadow = document.createElement("iframe");
+      inShadow.id = id;
+      Object.defineProperty(inShadow, "contentWindow", { value: childWindow });
+      (host.shadowRoot ?? host.attachShadow({ mode: "open" })).append(inShadow);
+      return childWindow;
+    };
+    const maskedWindow = shadowFrame("masked-host", "s");
+    const blockedWindow = shadowFrame("blocked-host", "x");
+    start({ sampleRate: 1, allowedIframeOrigins: [PAY] });
+    await recording();
+    expect(posted).toEqual([`s:snapshot@${PAY}`, `s:snapshot@${PAY}`]);
+
+    const typed = (value: string) => ({ type: 3, timestamp: Date.now(), data: { source: 0, adds: [], removes: [], texts: [{ id: 7, value }], attributes: [] } });
+    window.dispatchEvent(rrwebMessage(PAY, maskedWindow, typed("Fulano")));
+    window.dispatchEvent(rrwebMessage(PAY, blockedWindow, typed("Beltrano")));
+    await vi.advanceTimersByTimeAsync(5000);
+    const values = sentEvents().flatMap((e) => (e.data.texts as { value: string }[] | undefined) ?? []).map((t) => t.value);
+    expect(values).toEqual(["******"]);
   });
 
   it("an idle expiry keeps the iframes relaying; an interaction inside one wakes the session like one here", async () => {

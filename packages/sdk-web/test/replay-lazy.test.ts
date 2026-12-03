@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CohorlyWebOptions } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 // Its own file: the module registry is per file, so "never imported" means
 // no test here ever made the SDK import these modules. Only
@@ -43,6 +44,7 @@ describe("session replay stays out of pages that do not record", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     fetchMock = vi.fn(async () => new Response('{"status":1}', { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);

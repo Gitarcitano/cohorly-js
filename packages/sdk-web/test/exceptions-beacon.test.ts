@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExceptionListEntry, TrackedEvent } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 
 /** Blob stand-in that keeps what was passed in, so the beacon body can be read back. */
@@ -22,6 +23,7 @@ describe("pagehide", () => {
 
   it("sends fatal exceptions through sendBeacon first", async () => {
     window.localStorage.clear();
+    clearAllCookies();
     const fetchMock = vi.fn(async () => {
       throw new TypeError("Failed to fetch");
     });
@@ -63,6 +65,7 @@ describe("pagehide", () => {
 
   it("re-init leaves only the new client listening for pagehide", async () => {
     window.localStorage.clear();
+    clearAllCookies();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {

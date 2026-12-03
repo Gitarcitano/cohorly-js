@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Breadcrumb, CohorlyWebOptions, TrackedEvent } from "../src/index.js";
 import { cohorly, init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 const API_HOST = "https://ingest.example.com";
 
@@ -82,6 +83,7 @@ function xhrCrumbs(): Breadcrumb[] {
 describe("XHR breadcrumbs", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
   });
 

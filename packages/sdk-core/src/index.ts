@@ -3,6 +3,30 @@ export {
   MAX_BREADCRUMB_MESSAGE_LENGTH,
   MAX_BREADCRUMBS,
 } from "./client.js";
+export type {
+  ConsoleDroppedLine,
+  ConsoleLevel,
+  ConsoleLine,
+  ConsolePayload,
+  ConsoleRecorder,
+  ConsoleSink,
+} from "./console-record.js";
+export {
+  ARRAY_MARKER,
+  CIRCULAR_MARKER,
+  CONSOLE_LINES_PER_WINDOW,
+  CONSOLE_TAG,
+  CONSOLE_WINDOW_MS,
+  consoleRecorder,
+  formatConsoleMessage,
+  MAX_CONSOLE_DEPTH,
+  MAX_CONSOLE_KEYS,
+  MAX_CONSOLE_MESSAGE_CHARS,
+  MAX_CONSOLE_NODES,
+  OBJECT_MARKER,
+  UNSERIALIZABLE_MARKER,
+  WEB_SDK_PREFIX,
+} from "./console-record.js";
 export {
   buildExceptionList,
   buildRejectionList,
@@ -72,4 +96,6 @@ export type {
   PeopleProperties,
   TrackedEvent,
 } from "./types.js";
+export type { UrlSanitizerFn } from "./url-sanitizer.js";
+export { urlSanitizer } from "./url-sanitizer.js";
 export { uuid } from "./uuid.js";

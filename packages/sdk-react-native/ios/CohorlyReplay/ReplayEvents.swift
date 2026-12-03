@@ -53,8 +53,9 @@ enum ReplayEvents {
     }
 
     /// A touch start or end at `x`, `y` (points from the window's top left)
-    /// on the wireframe `id`: 0 (the player maps it to the screen root), or
-    /// the screenshot in screenshot mode.
+    /// on the wireframe `id`: the deepest one under the point in the last
+    /// snapshot sent (`ReplayWindowStatus.hitTest`), 0 (the screen root)
+    /// when none.
     static func touch(_ kind: TouchKind, x: Int, y: Int, timestamp: Int64, id: Int = 0) -> ReplayJSON {
         envelope(.incrementalSnapshot, data: [
             "source": .int(2),
@@ -69,6 +70,28 @@ enum ReplayEvents {
     /// A Custom event (`type: 5`) `{ tag, payload }`.
     static func custom(tag: String, payload: [String: ReplayJSON] = [:], timestamp: Int64) -> ReplayJSON {
         envelope(.custom, data: ["tag": .string(tag), "payload": .object(payload)], timestamp: timestamp)
+    }
+
+    /// Tag of the Custom event of the software keyboard.
+    static let keyboardTag = "keyboard"
+
+    /// The keyboard opened (or is open after a full snapshot), `height` in points.
+    static func keyboardOpened(height: Int, timestamp: Int64) -> ReplayJSON {
+        custom(tag: keyboardTag, payload: ["open": .bool(true), "height": .int(height)], timestamp: timestamp)
+    }
+
+    /// The keyboard closed (the payload is only `open`).
+    static func keyboardClosed(timestamp: Int64) -> ReplayJSON {
+        custom(tag: keyboardTag, payload: ["open": .bool(false)], timestamp: timestamp)
+    }
+
+    /// The `tag` of a Custom event, nil for any other event.
+    static func customTag(of event: ReplayJSON) -> String? {
+        guard type(of: event) == EventType.custom.rawValue,
+              case .object(let object) = event, case .object(let data)? = object["data"],
+              case .string(let tag)? = data["tag"]
+        else { return nil }
+        return tag
     }
 
     static func timestamp(of event: ReplayJSON) -> Int64? {
@@ -147,4 +170,6 @@ struct ReplayScreenCapture: Sendable {
     var mode: ReplayMode = .session
     /// The recorder's consent generation when captured.
     var generation: UInt64 = 0
+    /// The keyboard read with the capture, on the main thread.
+    var keyboard: ReplayKeyboardState = .closed
 }

@@ -7,6 +7,7 @@ import type { ReplayController, ReplayDeps, ReplayModule, SessionReplayOptions }
 import { startSessionReplay } from "../src/replay/session.js";
 import type { ClientFilter, FlagTrigger } from "../src/replay/triggers.js";
 import { flagMatches, matchesClientFilter, matchesUrlPattern, parseTriggers } from "../src/replay/triggers.js";
+import { clearAllCookies } from "./cookies.js";
 
 interface FilterCase {
   name: string;
@@ -174,6 +175,7 @@ describe("replay triggers in the controller", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    clearAllCookies();
     window.sessionStorage.clear();
     window.history.replaceState(null, "", "/");
     replay.startRecording.mockClear();

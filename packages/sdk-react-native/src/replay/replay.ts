@@ -26,6 +26,11 @@
  *   (one development warning per recording); the next checkout or screen
  *   change may fit; one plain checkout per CHECKOUT_EVERY_MS mends a chain
  *   a mutation too large broke. A native module without `shrink` gets a checkout.
+ * - Error mode with `shrink` below its last level (VEL-2361) judges each
+ *   snapshot as it is buffered: one too large to send never enters the error
+ *   buffer (nor its events up to the next Meta) and the smaller one is asked
+ *   at once, so the first exception finds a snapshot that fits. An exception
+ *   that still finds none waits for the smaller snapshot and goes with it.
  * - The replay quota pause (persisted) records a `session` draw like an
  *   `error` one until it ends, whatever `onErrorSampleRate` is; when it ends
  *   the buffer is sent first (mode `error`, no error marker), then session
@@ -49,6 +54,16 @@
  *   more than {@link MIN_DURATION_HOLD_MAX_BYTES}; then everything goes in
  *   order and nothing is held again. A recording that ends shorter sends
  *   nothing. Error mode never holds.
+ * - JS Custom events (VEL-2229, js-events.ts): `$network` and `$console`
+ *   from the app's JS are accepted only while a recording of the current
+ *   session runs (not paused, not closed), queued on that recording and
+ *   handed over at each drain merged by timestamp into the native events
+ *   (never between a Meta and its FullSnapshot), by the same path (session
+ *   upload with its hold and size rules, or the error buffer, where they
+ *   count as activity and fall in the segment of their time). Those older
+ *   than the recording's first Meta + FullSnapshot are dropped. The
+ *   console's pending `dropped` line is written into a recording before it
+ *   ends (pause, rotation, mode change).
  */
 import type { AsyncStorageLike } from "../types.js";
 import type { ChunkMode, Unit } from "./chunks.js";
@@ -65,6 +80,7 @@ import {
   packUnits,
 } from "./chunks.js";
 import { CHECKOUT_EVERY_MS, ERROR_SEND_GAP_MS, ErrorBuffer } from "./error-buffer.js";
+import { type JsEventsRecorder, recordJsEvents } from "./js-events.js";
 import type { NativeReplay } from "./native.js";
 import { MAX_SHRINK_LEVEL, resolveNativeReplay, warnReplayUnavailable, warnSnapshotTooLarge } from "./native.js";
 import type { ReplayDraw, ReplaySettings, SessionReplayOptions } from "./options.js";
@@ -110,6 +126,8 @@ export interface ReplayHost {
   distinctId: () => string;
   /** After every rotation, so the native crash config carries the new `$session_id`. */
   onRotate: () => void;
+  /** The app's `sanitizeUrl` for `$network` URLs (built with `urlSanitizer`); absent = unchanged. */
+  sanitizeUrl?: (url: string) => string;
   random?: () => number;
 }
 
@@ -129,7 +147,19 @@ interface Recording {
   shrinkWarned: boolean;
   /** When the last request (or the arrival at the last level) was made once no shrink level was left. */
   floorAt: number;
+  /** Error mode: a smaller snapshot was asked for and none was buffered since (it is also the checkout). */
+  smallerAsked: boolean;
+  /** JS Custom events (`$network`, `$console`) added since the last drain. */
+  js: JsEvent[];
 }
+
+interface JsEvent {
+  json: string;
+  at: number;
+}
+
+/** JS Custom events kept between two drains; more are dropped until the next drain. */
+export const MAX_JS_EVENTS_PER_DRAIN = 1000;
 
 interface HeldRecording {
   minDurationMs: number;
@@ -164,6 +194,12 @@ export class ReplayController {
   private closed = false;
   /** 404 on /replay, a native refusal or failure: no recording in this process. */
   private recordingOff = false;
+  /** What the app last asked (pauseSessionReplay); separate from the quota pause. Guards repeated calls. */
+  private appPaused = false;
+  /** The pause `apply()` sees: it moves on the serial chain, so a queued pause still stops the recorder when a resume follows at once. */
+  private appliedPaused = false;
+  /** When the app asked to pause: the recorder is only stopped later, so what it captured after this is never sent. */
+  private pauseCutoff: number | null = null;
   private nativeOn = false;
   /** `nativeStarts` of this controller's start (0: none). */
   private startTicket = 0;
@@ -180,6 +216,8 @@ export class ReplayController {
   /** The distinct id of each session rotated out, as it was when it rotated. */
   private readonly retiredIdentity = new Map<string, string>();
   private foreground: boolean;
+  /** The app went to the background (not just `inactive`: on iOS the app is still on screen then). */
+  private inBackground: boolean;
   private batches = 0;
   private readonly random: () => number;
   /** The remote settings copy as last read or fetched (remoteConfig only). */
@@ -192,6 +230,10 @@ export class ReplayController {
   private settingsDeadline: number | null = null;
   /** The minimum duration of the session just drawn (read by the store right after the draw). */
   private drawnMinDuration = 0;
+  /** The JS network and console observers (null: none). */
+  private jsEvents: JsEventsRecorder | null = null;
+  /** A recording that is ending and takes the console's last `dropped` line ({@link flushJsInto}). */
+  private flushingInto: Recording | null = null;
 
   constructor(
     private readonly settings: ReplaySettings,
@@ -202,6 +244,7 @@ export class ReplayController {
     const random = host.random ?? Math.random;
     this.random = random;
     this.foreground = appState === undefined || appState === "active";
+    this.inBackground = appState === "background";
     this.store = new ReplaySessionStore({
       storage: host.storage,
       key: replayStorageKey(host.token),
@@ -211,6 +254,10 @@ export class ReplayController {
       onRotate: (session, previous) => {
         // Before anything else: chunks of the outgoing session built later keep its identity.
         this.retiredIdentity.set(previous.id, host.distinctId());
+        // The outgoing recording still takes the console's pending dropped line.
+        if (this.active() && !this.appPaused && this.recording?.sessionId === previous.id) {
+          this.flushJsInto(this.recording);
+        }
         while (this.retiredIdentity.size > RETIRED_IDENTITIES) {
           this.retiredIdentity.delete(this.retiredIdentity.keys().next().value as string);
         }
@@ -278,7 +325,53 @@ export class ReplayController {
     unref(this.checkoutTimer);
     if (this.settings.remoteConfig && !isFresh(this.copy, Date.now())) this.requestSettings();
     if (this.store.last().draw === "pending") this.waitForSettings();
+    // After the client read its transport (constructor): the SDK's own fetch never goes through this.
+    this.jsEvents = recordJsEvents(
+      {
+        network: this.settings.network,
+        console: this.settings.console,
+        apiHost: this.host.apiHost,
+        sanitizeUrl: this.host.sanitizeUrl,
+      },
+      {
+        recording: () => this.jsRecording() !== null,
+        session: () => this.jsRecording()?.sessionId ?? null,
+        add: (tag: string, payload: unknown) => this.addCustom(tag, payload),
+      },
+    );
     void this.run(() => this.apply());
+  }
+
+  /**
+   * The recording a JS Custom event written now belongs to: a live recording
+   * of the current session with the app not in the background (the native
+   * recorder captures nothing there; `inactive` still counts, the app is on
+   * screen), else null.
+   */
+  private jsRecording(): Recording | null {
+    if (this.flushingInto) return this.flushingInto;
+    const rec = this.recording;
+    if (!rec || !this.active() || this.appPaused || this.inBackground) return null;
+    return rec.sessionId === this.store.last().id ? rec : null;
+  }
+
+  /** Queues a Custom event on the live recording, stamped now; dropped without one. */
+  private addCustom(tag: string, payload: unknown): void {
+    const rec = this.jsRecording();
+    if (!rec || rec.js.length >= MAX_JS_EVENTS_PER_DRAIN) return;
+    const at = Date.now();
+    rec.js.push({ json: JSON.stringify({ type: CUSTOM, timestamp: at, data: { tag, payload } }), at });
+  }
+
+  /** Writes the console's pending `dropped` line into `rec`, which is ending (it is drained next). */
+  private flushJsInto(rec: Recording | null): void {
+    if (!rec || !this.jsEvents || this.flushingInto) return;
+    this.flushingInto = rec;
+    try {
+      this.jsEvents.flush();
+    } finally {
+      this.flushingInto = null;
+    }
   }
 
   /** `$session_id` for an event built now; a tracked event in the foreground is activity. */
@@ -325,13 +418,17 @@ export class ReplayController {
     if (state === "active") {
       const was = this.foreground;
       this.foreground = true;
+      this.inBackground = false;
       // May rotate (more than 30 min in background, or 24 h of session).
       if (!was) this.store.foreground();
       return;
     }
     if (state !== "background" && state !== "inactive") return;
     this.foreground = false;
-    if (state === "background") this.store.background();
+    if (state === "background") {
+      this.inBackground = true;
+      this.store.background();
+    }
     if (!this.active()) return;
     void this.run(async () => {
       if (this.recording) await this.drainInto(this.recording);
@@ -352,6 +449,72 @@ export class ReplayController {
   /** The client is replaced (a later init()) or stopped. */
   stop(): void {
     this.close();
+  }
+
+  /**
+   * pauseSessionReplay() (VEL-2247): the recorder stops (what it captured goes
+   * to its session first, the error buffer is dropped) and stays stopped, in
+   * the same session, until resumeSessionReplay(). Events are not affected.
+   * Memory only; no effect once closed or when recording is off.
+   */
+  pauseRecording(): void {
+    if (this.closed || this.recordingOff || this.appPaused) return;
+    // Before the pause: the recording drained next still takes it.
+    this.flushJsInto(this.jsRecording());
+    this.appPaused = true;
+    this.pauseCutoff = Date.now();
+    this.queueAppPause(true);
+  }
+
+  /** resumeSessionReplay(): records again as the session's draw and the quota dictate, from a full snapshot. */
+  resumeRecording(): void {
+    if (this.closed || this.recordingOff || !this.appPaused) return;
+    this.appPaused = false;
+    this.queueAppPause(false);
+  }
+
+  private queueAppPause(paused: boolean): void {
+    const settle = () => {
+      this.appliedPaused = paused;
+      // A pause asked again meanwhile keeps its cutoff.
+      if (!paused && !this.appPaused) this.pauseCutoff = null;
+    };
+    if (!this.active()) {
+      settle();
+      return;
+    }
+    void this.run(async () => {
+      this.appliedPaused = paused;
+      await this.apply();
+      settle();
+    });
+  }
+
+  /** Drops what the recorder captured after the app asked to pause. */
+  private beforePauseCutoff(batches: string[]): string[] {
+    const cutoff = this.pauseCutoff;
+    if (cutoff === null) return batches;
+    const kept: string[] = [];
+    for (const batch of batches) {
+      let events: unknown;
+      try {
+        events = JSON.parse(batch);
+      } catch {
+        kept.push(batch);
+        continue;
+      }
+      if (!Array.isArray(events)) {
+        kept.push(batch);
+        continue;
+      }
+      const before = events.filter((e) => {
+        const at = (e as { timestamp?: unknown } | null)?.timestamp;
+        return typeof at !== "number" || at <= cutoff;
+      });
+      if (before.length === events.length) kept.push(batch);
+      else if (before.length > 0) kept.push(JSON.stringify(before));
+    }
+    return kept;
   }
 
   private active(): boolean {
@@ -446,6 +609,8 @@ export class ReplayController {
   }
 
   private effectiveMode(session: ReplaySessionState): ChunkMode | null {
+    // The app's pause comes before the quota's: the quota pause records in error mode, this one stops.
+    if (this.appliedPaused) return null;
     if (session.draw === "none" || session.draw === "pending") return null;
     if (session.draw === "session" && Date.now() < this.store.quotaPausedUntil()) return "error";
     return session.draw;
@@ -472,6 +637,7 @@ export class ReplayController {
     const rec = this.recording;
     if (rec && (rec.sessionId !== session.id || rec.mode !== mode)) {
       // What was captured so far belongs to the recording that ends here.
+      if (!this.appliedPaused) this.flushJsInto(rec);
       await this.drainInto(rec);
       if (!this.active()) return;
       if (rec.mode === "error") {
@@ -485,7 +651,8 @@ export class ReplayController {
         }
       }
       this.buffer.clear();
-      if (this.pendingError?.sessionId !== session.id) this.pendingError = null;
+      // An exception waits only for a snapshot of its own session still in error mode.
+      if (this.pendingError?.sessionId !== session.id || mode !== "error") this.pendingError = null;
     }
     if (mode === null) {
       this.recording = null;
@@ -536,6 +703,8 @@ export class ReplayController {
       shrink: 0,
       shrinkWarned: false,
       floorAt: 0,
+      smallerAsked: false,
+      js: [],
     };
   }
 
@@ -556,10 +725,13 @@ export class ReplayController {
 
   /** Pulls what native code captured and hands it to `rec`'s session and mode. */
   private async drainInto(rec: Recording): Promise<void> {
-    const drained = await this.native.drain();
-    if (!this.active() || drained.length === 0) return;
-    if (this.foreground) this.store.noteActivity();
-    const batches = this.fromSnapshot(rec, drained);
+    const drained = this.beforePauseCutoff(await this.native.drain());
+    if (!this.active()) return;
+    const js = rec.js.splice(0);
+    if (drained.length === 0 && js.length === 0) return;
+    if (drained.length > 0 && this.foreground) this.store.noteActivity();
+    const awaited = rec.awaitSnapshot;
+    const batches = this.withJsEvents(this.fromSnapshot(rec, drained), js, rec, awaited);
     if (batches.length === 0) return;
     if (rec.mode === "session") {
       // Paused by the quota: what it captured meanwhile would be refused too.
@@ -568,6 +740,78 @@ export class ReplayController {
     } else {
       await this.bufferBatches(rec, batches);
     }
+  }
+
+  /**
+   * The native batches of a drain with its JS events merged in by
+   * timestamp (the native batches unchanged without any): an event goes
+   * after every native event not newer than it and never between a Meta and
+   * its FullSnapshot, so each lands in the error buffer segment of its time.
+   * Each native batch stays a batch of its own (admitUnits judges a batch
+   * holding a snapshot as one unit, so merging them would let the mutations
+   * before a new snapshot through while suppressed). JS events between two
+   * native batches, or after the last, go as a batch of their own; only a
+   * native batch with a JS event inside its time span is rebuilt, the others
+   * go on as the strings native code wrote (screenshots are large). None
+   * before the recording's first snapshot; in the drain that found it
+   * (`opening`: the batches start at its Meta), only those from the Meta on.
+   */
+  private withJsEvents(batches: string[], js: JsEvent[], rec: Recording, opening: boolean): string[] {
+    if (js.length === 0 || rec.awaitSnapshot) return batches;
+    const timestamp = (event: unknown) => {
+      const at = (event as { timestamp?: unknown } | null)?.timestamp;
+      return typeof at === "number" && Number.isFinite(at) ? at : undefined;
+    };
+    const natives = batches.map((raw) => {
+      try {
+        const events: unknown = JSON.parse(raw);
+        return { raw, events: Array.isArray(events) ? events : null };
+      } catch {
+        // Unreadable: passed on as is, downstream skips it.
+        return { raw, events: null };
+      }
+    });
+    const firstEvents = natives.find((batch) => batch.events?.length)?.events;
+    const from = (opening ? timestamp(firstEvents?.[0]) : undefined) ?? Number.NEGATIVE_INFINITY;
+    const kept = js.filter((event) => event.at >= from).sort((x, y) => x.at - y.at);
+    if (kept.length === 0) return batches;
+    const out: string[] = [];
+    let next = 0;
+    const takeBefore = (limit: number) => {
+      const taken: string[] = [];
+      while (next < kept.length && kept[next].at < limit) taken.push(kept[next++].json);
+      if (taken.length > 0) out.push(`[${taken.join(",")}]`);
+    };
+    let previous: unknown;
+    for (const { raw, events } of natives) {
+      if (!events || events.length === 0) {
+        out.push(raw);
+        continue;
+      }
+      const times = events.map(timestamp).filter((at): at is number => at !== undefined);
+      // A Meta closing the previous batch and its FullSnapshot opening this one stay together.
+      const splitSnapshot = eventType(previous) === META && eventType(events[0]) === FULL_SNAPSHOT;
+      if (times.length > 0 && !splitSnapshot) takeBefore(times[0]);
+      const last = times.length > 0 ? times[times.length - 1] : Number.NEGATIVE_INFINITY;
+      if (next >= kept.length || kept[next].at >= last) {
+        out.push(raw);
+      } else {
+        const rebuilt: string[] = [];
+        for (const event of events) {
+          const at = timestamp(event);
+          const snapshotOfMeta = eventType(previous) === META && eventType(event) === FULL_SNAPSHOT;
+          if (at !== undefined && !snapshotOfMeta) {
+            while (next < kept.length && kept[next].at < at) rebuilt.push(kept[next++].json);
+          }
+          rebuilt.push(JSON.stringify(event));
+          previous = event;
+        }
+        out.push(`[${rebuilt.join(",")}]`);
+      }
+      previous = events[events.length - 1];
+    }
+    takeBefore(Number.POSITIVE_INFINITY);
+    return out;
   }
 
   /** A recording waiting for its first snapshot drops every event before a Meta + FullSnapshot. */
@@ -677,8 +921,17 @@ export class ReplayController {
     await this.native.shrink(rec.shrink);
   }
 
+  /** A smaller snapshot of `rec` can still be asked for (so one will come). */
+  private canShrink(rec: Recording): boolean {
+    return this.native.shrink !== undefined && rec.shrink < MAX_SHRINK_LEVEL;
+  }
+
   private async bufferBatches(rec: Recording, batches: string[]): Promise<void> {
     let needCheckout = false;
+    // Without a smaller snapshot to ask for, a snapshot too large is buffered as before (no loop).
+    const judge = this.canShrink(rec);
+    const budget = judge ? MAX_CHUNK_BYTES - headerBytes(rec.sessionId, this.identityOf(rec.sessionId), "error") : 0;
+    let tooLarge = false;
     for (const batch of batches) {
       let events: unknown;
       try {
@@ -689,17 +942,40 @@ export class ReplayController {
       if (!Array.isArray(events)) continue;
       for (const event of events) {
         if (typeof event !== "object" || event === null) continue;
-        if (this.buffer.push(event as { type?: unknown; timestamp?: unknown }, JSON.stringify(event))) {
+        const json = JSON.stringify(event);
+        if (eventType(event) === FULL_SNAPSHOT) {
+          if (judge && !this.snapshotFits(json, budget)) {
+            this.buffer.dropSnapshot();
+            tooLarge = true;
+            continue;
+          }
+          // A later snapshot that fits in the same drain asks for nothing.
+          tooLarge = false;
+          rec.smallerAsked = false;
+        }
+        if (this.buffer.push(event as { type?: unknown; timestamp?: unknown }, json)) {
           needCheckout = true;
         }
       }
     }
-    if (needCheckout) await this.native.checkout();
+    // The smaller snapshot is also the checkout.
+    if (tooLarge && this.recording === rec) {
+      rec.smallerAsked = true;
+      await this.requestSmallerSnapshot(rec);
+    } else if (needCheckout) await this.native.checkout();
     const pending = this.pendingError;
     if (pending?.sessionId === rec.sessionId && this.buffer.hasSnapshot()) {
       this.pendingError = null;
       await this.handleError(rec.sessionId, pending.at);
     }
+  }
+
+  /** Whether a FullSnapshot (with the Meta buffered just before it) fits one error chunk, as admitUnits judges it. */
+  private snapshotFits(json: string, budget: number): boolean {
+    const before = this.buffer.newest();
+    const [unit] =
+      before?.type === META ? eventUnits([before.json, json], [META, FULL_SNAPSHOT]) : eventUnits([json], [FULL_SNAPSHOT]);
+    return unit.bytes + 2 <= budget;
   }
 
   private async handleError(sessionId: string, at: number): Promise<void> {
@@ -754,7 +1030,8 @@ export class ReplayController {
     if (cut.kind === "need-snapshot") {
       if (errorAt !== undefined && keepBuffering) {
         this.pendingError = { sessionId: rec.sessionId, at: errorAt };
-        await this.native.checkout();
+        // A smaller snapshot already on its way is the one it waits for.
+        if (!rec.smallerAsked) await this.native.checkout();
       }
       return;
     }
@@ -771,7 +1048,16 @@ export class ReplayController {
     );
     if (!kept.some((u) => u.hasSnapshot)) {
       // Every snapshot was too large: a marker alone would replay nothing.
-      if (keepBuffering) await this.requestSmallerSnapshot(rec);
+      if (keepBuffering) {
+        // The smaller snapshot asked for now takes the exception with it (even with the same data as the
+        // one dropped); none comes past the last level, where nothing waits, as before.
+        if (this.canShrink(rec)) {
+          if (errorAt !== undefined) this.pendingError = { sessionId, at: errorAt };
+          rec.smallerAsked = true;
+          this.buffer.unsent();
+        }
+        await this.requestSmallerSnapshot(rec);
+      }
       return;
     }
     this.lastErrorSend = { sessionId, at: Date.now() };
@@ -804,6 +1090,7 @@ export class ReplayController {
   private turnOff(): void {
     if (this.recordingOff) return;
     this.recordingOff = true;
+    this.unobserveJs();
     this.clearTimers();
     this.recording = null;
     this.pendingError = null;
@@ -812,6 +1099,12 @@ export class ReplayController {
       this.nativeOn = false;
       this.stopNative();
     }
+  }
+
+  private unobserveJs(): void {
+    const recorder = this.jsEvents;
+    this.jsEvents = null;
+    recorder?.stop();
   }
 
   /** Stops the native recording unless a later controller has started its own since. */
@@ -823,6 +1116,7 @@ export class ReplayController {
     if (this.closed) return;
     const wasOn = this.nativeOn;
     this.closed = true;
+    this.unobserveJs();
     this.clearTimers();
     this.recording = null;
     this.pendingError = null;

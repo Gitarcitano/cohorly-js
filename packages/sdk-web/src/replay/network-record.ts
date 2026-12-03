@@ -8,6 +8,7 @@ import { SCRUB_TRUNCATED } from "@cohorly/core";
 import type { NetworkCapture, NetworkDetail, ObservedRequest } from "../network.js";
 import { absoluteWithoutQuery } from "../network.js";
 import { cleanHeaders, clipText, MAX_BODY_BYTES, networkCapture, utf8Length } from "../network-capture.js";
+import { sanitizeUrl } from "../url.js";
 import type { NetworkEntry, NetworkMessage, SessionReplayNetworkOptions } from "./session.js";
 
 export interface NetworkPayload {
@@ -135,7 +136,8 @@ export function networkRecorder(
     payload: (request) => {
       const basic: NetworkPayload = {
         method: request.method,
-        url: strippedUrl(request.url),
+        // allowUrls is matched on the URL before sanitizeUrl, redact gets it after.
+        url: sanitizeUrl(strippedUrl(request.url)),
         status: request.status ?? 0,
         duration_ms: request.durationMs,
       };

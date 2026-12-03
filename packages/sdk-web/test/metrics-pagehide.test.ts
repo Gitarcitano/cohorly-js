@@ -2,6 +2,7 @@ import { MetricsAggregator } from "@cohorly/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TrackedEvent } from "../src/index.js";
 import { init } from "../src/index.js";
+import { clearAllCookies } from "./cookies.js";
 
 /** Blob stand-in that keeps what was passed in, so the beacon body can be read back. */
 class RecordingBlob {
@@ -10,6 +11,7 @@ class RecordingBlob {
 
 function setup() {
   window.localStorage.clear();
+  clearAllCookies();
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => {

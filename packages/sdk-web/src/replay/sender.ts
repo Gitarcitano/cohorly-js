@@ -250,9 +250,8 @@ export class ReplaySender {
     );
   }
 
-  private url(query: boolean, gzip: boolean): string {
+  private url(gzip: boolean): string {
     const base = `${this.options.apiHost.replace(/\/+$/, "")}/replay`;
-    if (!query) return base;
     const params: string[] = [];
     if (this.options.token !== undefined) {
       params.push(`token=${encodeURIComponent(this.options.token)}`);
@@ -318,21 +317,15 @@ export class ReplaySender {
       const enc =
         encoded ?? (keepalive ? encodeBodySync(chunkJson(chunk)) : await encodeBody(chunkJson(chunk)));
       if (epoch !== this.epoch) return;
-      const headers: Record<string, string> = keepalive
-        ? // CORS-safelisted: a keepalive request cannot wait for a preflight.
-          { "content-type": "text/plain;charset=UTF-8" }
-        : {
-            "content-type": "application/json",
-            ...(this.options.token !== undefined ? { "x-cohorly-token": this.options.token } : {}),
-            ...(enc.gzip ? { "content-encoding": "gzip" } : {}),
-          };
       if (keepalive) {
         bytes = enc.bytes;
         this.keepaliveBytes += bytes;
       }
-      const res = await fetch(this.url(keepalive, keepalive && enc.gzip), {
+      // A simple request on both paths (VEL-2470): token and compression in
+      // the query and a CORS-safelisted content type, so no preflight.
+      const res = await fetch(this.url(enc.gzip), {
         method: "POST",
-        headers,
+        headers: { "content-type": "text/plain;charset=UTF-8" },
         body: enc.body as BodyInit,
         keepalive,
       });
