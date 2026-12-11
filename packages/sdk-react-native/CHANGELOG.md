@@ -1,5 +1,19 @@
 # @cohorly/react-native
 
+## 1.9.2
+
+### Patch Changes
+
+- 85562dc: Android session replay reads a background border from a small drawn sample instead of a private field, so StrictMode no longer reports non-SDK API use.
+
+## 1.9.1
+
+### Patch Changes
+
+- 22b1a63: `$feature_flag_called` dedup is persisted for 24 hours per (flag, value, evaluation reason, id), so an app restart does not re-send it, while a reason change (for example an experiment starting) always sends. A read while opted out no longer marks the exposure as sent. `identify()` and `reset()` still release it.
+- Updated dependencies [22b1a63]
+  - @cohorly/core@0.7.1
+
 ## 1.9.0
 
 ### Minor Changes

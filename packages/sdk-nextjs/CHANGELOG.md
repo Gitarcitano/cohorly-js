@@ -1,5 +1,14 @@
 # @cohorly/nextjs
 
+## 0.4.7
+
+### Patch Changes
+
+- Updated dependencies [22b1a63]
+  - @cohorly/core@0.7.1
+  - @cohorly/node@0.5.5
+  - @cohorly/react@0.4.6
+
 ## 0.4.6
 
 ### Patch Changes

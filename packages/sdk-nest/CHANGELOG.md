@@ -1,5 +1,11 @@
 # @cohorly/nest
 
+## 0.4.5
+
+### Patch Changes
+
+- @cohorly/node@0.5.5
+
 ## 0.4.4
 
 ### Patch Changes

@@ -119,6 +119,100 @@ describe("web feature flags", () => {
     expect(fired[0].properties.$feature_flag_response).toBe("blue");
   });
 
+  it("keeps the exposure across a reload for 24h; identify() and reset() release it", async () => {
+    const realNow = Date.now();
+    let offset = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realNow + offset);
+    const options = {
+      apiHost: "http://localhost:4000",
+      token: "tok-w",
+      loadFeatureFlags: false,
+    };
+    try {
+      init(options);
+      await cohorly.reloadFeatureFlags();
+      cohorly.getFeatureFlag("banner");
+      expect(exposures()).toHaveLength(1);
+
+      init(options); // page reload: new client over the same localStorage
+      await cohorly.reloadFeatureFlags();
+      cohorly.getFeatureFlag("banner");
+      expect(exposures()).toHaveLength(1);
+
+      offset = 24 * 60 * 60 * 1000 + 1;
+      cohorly.getFeatureFlag("banner");
+      expect(exposures()).toHaveLength(2);
+
+      await cohorly.identify("user-1");
+      await cohorly.reloadFeatureFlags();
+      cohorly.getFeatureFlag("banner");
+      expect(exposures()).toHaveLength(3);
+
+      init(options);
+      await cohorly.reloadFeatureFlags();
+      cohorly.getFeatureFlag("banner");
+      expect(exposures()).toHaveLength(3);
+
+      cohorly.reset();
+      await cohorly.reloadFeatureFlags();
+      cohorly.getFeatureFlag("banner");
+      expect(exposures()).toHaveLength(4);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("re-sends on a reason change (new instance too), never on the same reason", async () => {
+    const options = {
+      apiHost: "http://localhost:4000",
+      token: "tok-w",
+      loadFeatureFlags: false,
+    };
+    let reason = "flag_inactive";
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({
+        flags: { exp: { enabled: false, variant: null, payload: null, reason } },
+      }),
+    );
+    init(options);
+    await cohorly.reloadFeatureFlags();
+    cohorly.getFeatureFlag("exp");
+    cohorly.getFeatureFlag("exp");
+    expect(exposures()).toHaveLength(1);
+
+    reason = "rule:0"; // experiment started
+    await cohorly.reloadFeatureFlags();
+    cohorly.getFeatureFlag("exp");
+    expect(exposures()).toHaveLength(2);
+
+    init(options); // page reload, same reason: nothing new
+    await cohorly.reloadFeatureFlags();
+    cohorly.getFeatureFlag("exp");
+    expect(exposures()).toHaveLength(2);
+
+    reason = "holdout:h1"; // new reason after a reload
+    init(options);
+    await cohorly.reloadFeatureFlags();
+    cohorly.getFeatureFlag("exp");
+    expect(exposures()).toHaveLength(3);
+  });
+
+  it("an opted-out read is not marked sent: opt-in then read sends", async () => {
+    init({
+      apiHost: "http://localhost:4000",
+      token: "tok-w",
+      loadFeatureFlags: false,
+    });
+    await cohorly.reloadFeatureFlags();
+    cohorly.optOutTracking();
+    cohorly.getFeatureFlag("banner");
+    cohorly.optInTracking();
+    cohorly.getFeatureFlag("banner");
+    expect(exposures()).toHaveLength(1);
+    cohorly.getFeatureFlag("banner");
+    expect(exposures()).toHaveLength(1);
+  });
+
   it("sendExposureEvents: false silences exposures", async () => {
     init({
       apiHost: "http://localhost:4000",

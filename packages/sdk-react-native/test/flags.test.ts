@@ -293,6 +293,56 @@ describe("react-native feature flags", () => {
     expect(exposures(requests, storage)).toHaveLength(3);
   });
 
+  it("keeps the exposure across a restart for 24h; identify() and reset() release it", async () => {
+    const realNow = Date.now();
+    let offset = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realNow + offset);
+    const { fetchImpl, requests } = createFlagsFetch();
+    const storage = new FakeStorage();
+    const open = async () => {
+      const client = makeClient(fetchImpl, storage, { loadFeatureFlags: false });
+      await client.ready;
+      await client.reloadFeatureFlags();
+      return client;
+    };
+    const read = async (client: CohorlyClient) => {
+      client.isFeatureEnabled("checkout");
+      await client.flush();
+    };
+    try {
+      const first = await open();
+      await read(first);
+      first.stop();
+      expect(exposures(requests, storage)).toHaveLength(1);
+
+      const second = await open(); // restart: new client over the same storage
+      await read(second);
+      expect(exposures(requests, storage)).toHaveLength(1);
+
+      offset = 24 * 60 * 60 * 1000 + 1;
+      await read(second);
+      expect(exposures(requests, storage)).toHaveLength(2);
+
+      second.identify("user-1");
+      await second.reloadFeatureFlags();
+      await read(second);
+      second.stop();
+      expect(exposures(requests, storage)).toHaveLength(3);
+
+      const third = await open();
+      await read(third);
+      expect(exposures(requests, storage)).toHaveLength(3);
+
+      third.reset();
+      await third.reloadFeatureFlags();
+      await read(third);
+      third.stop();
+      expect(exposures(requests, storage)).toHaveLength(4);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it("sendExposureEvents: false silences exposures", async () => {
     const { fetchImpl, requests } = createFlagsFetch();
     const storage = new FakeStorage();
@@ -696,13 +746,54 @@ describe("react-native flag persistence", () => {
     expect(fired[0].properties.$feature_flag).toBe("banner");
   });
 
+  it("keys the dedup by evaluation reason: a reason change re-sends, even on a relaunch", async () => {
+    const storage = new FakeStorage();
+    const flagsWith = (reason: string) => ({
+      exp: { enabled: false, variant: null, payload: null, reason },
+    });
+    const run = async (reason: string, reads: number) => {
+      const { fetchImpl, requests } = createFlagsFetch(flagsWith(reason));
+      const client = makeClient(fetchImpl, storage);
+      await client.ready;
+      // A relaunch first serves the persisted cache; read after the network lands.
+      await client.reloadFeatureFlags();
+      for (let i = 0; i < reads; i++) client.getFeatureFlag("exp");
+      await client.flush();
+      client.stop();
+      return exposures(requests, storage).length;
+    };
+    expect(await run("flag_inactive", 2)).toBe(1);
+    // Experiment starts: same flag and value, new reason.
+    expect(await run("rule:0", 2)).toBe(1);
+    // Same reason again within 24h: nothing.
+    expect(await run("rule:0", 1)).toBe(0);
+    expect(await run("holdout:h1", 1)).toBe(1);
+  });
+
+  it("does not mark an opted-out read as sent: opt-in then read sends once", async () => {
+    const storage = new FakeStorage();
+    const { fetchImpl, requests } = createFlagsFetch();
+    const client = makeClient(fetchImpl, storage);
+    await client.ready;
+    await vi.waitFor(() => expect(client.areFeatureFlagsLoaded()).toBe(true));
+    client.optOutTracking();
+    client.getFeatureFlag("banner");
+    expect(storage.store.get("cohorly:exposures")).toBeUndefined();
+    client.optInTracking();
+    client.getFeatureFlag("banner");
+    client.getFeatureFlag("banner");
+    await client.flush();
+    client.stop();
+    expect(exposures(requests, storage)).toHaveLength(1);
+  });
+
   it("marks exposures served from persistence, without duplicating on recovery", async () => {
     const storage = new FakeStorage();
     const first = makeClient(createFlagsFetch().fetchImpl, storage);
     await first.ready;
-    await vi.waitFor(() => expect(first.isFeatureEnabled("checkout")).toBe(true));
-    // Drain the queue so first's own exposure is not still sitting in the
-    // shared persisted queue when the relaunched client hydrates it.
+    // Wait without reading a flag: a read would persist its exposure (R9)
+    // and the relaunched client would rightly not re-emit it.
+    await vi.waitFor(() => expect(first.areFeatureFlagsLoaded()).toBe(true));
     await first.flush();
     first.stop();
 

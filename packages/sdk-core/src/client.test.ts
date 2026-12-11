@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CohorlyClient } from "./client.js";
+import {
+  CohorlyClient,
+  EXPOSURE_DEDUP_TTL_MS,
+  MAX_PERSISTED_EXPOSURES,
+} from "./client.js";
 import { TransportError } from "./transport.js";
 import type { CohorlyStorage, CohorlyTransport } from "./types.js";
 
@@ -1275,6 +1279,243 @@ describe("feature flag exposure events", () => {
     client.getFeatureFlag("nope");
     client.isFeatureEnabled("nope");
     expect(exposures()).toHaveLength(0);
+  });
+
+  describe("persisted dedup (R9)", () => {
+    const flags = flagsResponse.flags;
+    const newClient = (storage: CohorlyStorage) =>
+      new CohorlyClient({
+        apiHost: "http://localhost:4000",
+        storage,
+        transport: async () => {},
+        flushIntervalMs: 0,
+        fetcher: async () => ({ flags }),
+      });
+    const count = (storage: CohorlyStorage) =>
+      (JSON.parse(storage.get("cohorly_queue") ?? "[]") as { event: string }[]).filter(
+        (e) => e.event === "$feature_flag_called",
+      ).length;
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("does not re-send after a reload, re-sends after 24h, identify() and reset()", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const storage = makeStorage();
+      const first = newClient(storage);
+      await first.reloadFeatureFlags();
+      first.getFeatureFlag("banner");
+      expect(count(storage)).toBe(1);
+
+      const second = newClient(storage);
+      await second.reloadFeatureFlags();
+      second.getFeatureFlag("banner");
+      expect(count(storage)).toBe(1);
+
+      vi.advanceTimersByTime(EXPOSURE_DEDUP_TTL_MS - 1);
+      second.getFeatureFlag("banner");
+      expect(count(storage)).toBe(1);
+
+      vi.advanceTimersByTime(2);
+      second.getFeatureFlag("banner");
+      expect(count(storage)).toBe(2);
+
+      const third = newClient(storage);
+      await third.reloadFeatureFlags();
+      third.getFeatureFlag("banner");
+      expect(count(storage)).toBe(2);
+
+      await third.identify("user-1");
+      await third.reloadFeatureFlags();
+      third.getFeatureFlag("banner");
+      expect(count(storage)).toBe(3);
+
+      const fourth = newClient(storage);
+      await fourth.reloadFeatureFlags();
+      fourth.getFeatureFlag("banner");
+      expect(count(storage)).toBe(3);
+
+      fourth.reset();
+      await fourth.reloadFeatureFlags();
+      fourth.getFeatureFlag("banner");
+      expect(count(storage)).toBe(4);
+    });
+
+    it("two clients on one storage never re-send nor drop each other's exposures", async () => {
+      const storage = makeStorage();
+      const tabA = newClient(storage);
+      const tabB = newClient(storage);
+      await tabA.reloadFeatureFlags();
+      await tabB.reloadFeatureFlags();
+      const sentA = vi.spyOn(tabA, "track");
+      const sentB = vi.spyOn(tabB, "track");
+
+      tabA.getFeatureFlag("banner");
+      tabB.getFeatureFlag("banner");
+      tabB.getFeatureFlag("checkout");
+      tabA.getFeatureFlag("checkout");
+      expect(sentA.mock.calls.map((c) => c[1]?.$feature_flag)).toEqual(["banner"]);
+      expect(sentB.mock.calls.map((c) => c[1]?.$feature_flag)).toEqual(["checkout"]);
+
+      const reloaded = newClient(storage);
+      await reloaded.reloadFeatureFlags();
+      const sentAfterReload = vi.spyOn(reloaded, "track");
+      reloaded.getFeatureFlag("banner");
+      reloaded.getFeatureFlag("checkout");
+      expect(sentAfterReload).not.toHaveBeenCalled();
+    });
+
+    it("a read of an exposure already sent here does not touch storage", async () => {
+      const storage = makeStorage();
+      const client = newClient(storage);
+      await client.reloadFeatureFlags();
+      client.getFeatureFlag("banner");
+      const reads = vi.spyOn(storage, "get");
+      client.getFeatureFlag("banner");
+      client.getFeatureFlag("banner");
+      expect(reads.mock.calls.filter(([k]) => k === "chl_exposures")).toHaveLength(0);
+    });
+
+    it("keys by value and survives a corrupt or throwing record", async () => {
+      const storage = makeStorage();
+      const a = newClient(storage);
+      await a.reloadFeatureFlags();
+      a.getFeatureFlag("banner");
+      expect(count(storage)).toBe(1);
+
+      const changed = new CohorlyClient({
+        apiHost: "http://localhost:4000",
+        storage,
+        transport: async () => {},
+        flushIntervalMs: 0,
+        fetcher: async () => ({
+          flags: { banner: { enabled: true, variant: "red", payload: null, reason: "r" } },
+        }),
+      });
+      await changed.reloadFeatureFlags();
+      changed.getFeatureFlag("banner");
+      expect(count(storage)).toBe(2);
+
+      storage.set("chl_exposures", "{not json");
+      const corrupt = newClient(storage);
+      await corrupt.reloadFeatureFlags();
+      expect(() => corrupt.getFeatureFlag("banner")).not.toThrow();
+      expect(count(storage)).toBe(3);
+
+      const base = makeStorage();
+      const throwing: CohorlyStorage = {
+        ...base,
+        set: (k, v) => {
+          if (k === "chl_exposures") throw new Error("quota");
+          base.set(k, v);
+        },
+      };
+      const c = newClient(throwing);
+      await c.reloadFeatureFlags();
+      expect(() => c.getFeatureFlag("banner")).not.toThrow();
+      c.getFeatureFlag("banner");
+      expect(count(base)).toBe(1);
+    });
+
+    it("keys by evaluation reason: a reason change re-sends, the same reason does not", async () => {
+      const storage = makeStorage();
+      const withReason = (reason: string) =>
+        new CohorlyClient({
+          apiHost: "http://localhost:4000",
+          storage,
+          transport: async () => {},
+          flushIntervalMs: 0,
+          fetcher: async () => ({
+            flags: { exp: { enabled: false, variant: null, payload: null, reason } },
+          }),
+        });
+      const inactive = withReason("flag_inactive");
+      await inactive.reloadFeatureFlags();
+      inactive.getFeatureFlag("exp");
+      inactive.getFeatureFlag("exp");
+      expect(count(storage)).toBe(1);
+
+      // Same flag and value, new reason (experiment started), new instance.
+      const started = withReason("rule:0");
+      await started.reloadFeatureFlags();
+      started.getFeatureFlag("exp");
+      started.getFeatureFlag("exp");
+      expect(count(storage)).toBe(2);
+
+      // Same session: reason flips back (pause) then forward (resume).
+      await started.reloadFeatureFlags();
+      const again = withReason("rule:0");
+      await again.reloadFeatureFlags();
+      again.getFeatureFlag("exp");
+      expect(count(storage)).toBe(2);
+      const paused = withReason("flag_inactive");
+      await paused.reloadFeatureFlags();
+      paused.getFeatureFlag("exp");
+      expect(count(storage)).toBe(2);
+      const resumed = withReason("holdout:h1");
+      await resumed.reloadFeatureFlags();
+      resumed.getFeatureFlag("exp");
+      expect(count(storage)).toBe(3);
+    });
+
+    it("re-sends on a reason change inside one live client", async () => {
+      const storage = makeStorage();
+      let reason = "flag_inactive";
+      const client = new CohorlyClient({
+        apiHost: "http://localhost:4000",
+        storage,
+        transport: async () => {},
+        flushIntervalMs: 0,
+        fetcher: async () => ({
+          flags: { exp: { enabled: false, variant: null, payload: null, reason } },
+        }),
+      });
+      await client.reloadFeatureFlags();
+      client.getFeatureFlag("exp");
+      reason = "rule:0";
+      await client.reloadFeatureFlags();
+      client.getFeatureFlag("exp");
+      expect(count(storage)).toBe(2);
+      reason = "flag_inactive";
+      await client.reloadFeatureFlags();
+      client.getFeatureFlag("exp");
+      expect(count(storage)).toBe(2);
+    });
+
+    it("an opted-out read does not mark the exposure as sent", async () => {
+      const storage = makeStorage();
+      const client = newClient(storage);
+      await client.reloadFeatureFlags();
+      client.optOutTracking();
+      client.getFeatureFlag("banner");
+      expect(storage.get("chl_exposures")).toBeFalsy();
+      client.optInTracking();
+      client.getFeatureFlag("banner");
+      expect(count(storage)).toBe(1);
+      client.getFeatureFlag("banner");
+      expect(count(storage)).toBe(1);
+    });
+
+    it("caps persisted entries", async () => {
+      const storage = makeStorage();
+      const many: Record<string, unknown> = {};
+      for (let i = 0; i < MAX_PERSISTED_EXPOSURES + 20; i++) {
+        many[`f${i}`] = { enabled: true, variant: null, payload: null, reason: "r" };
+      }
+      const client = new CohorlyClient({
+        apiHost: "http://localhost:4000",
+        storage,
+        transport: async () => {},
+        flushIntervalMs: 0,
+        fetcher: async () => ({ flags: many }),
+      });
+      await client.reloadFeatureFlags();
+      for (const k of Object.keys(many)) client.getFeatureFlag(k);
+      const record = JSON.parse(storage.get("chl_exposures") ?? "{}");
+      expect(record.entries).toHaveLength(MAX_PERSISTED_EXPOSURES);
+    });
   });
 
   it("sendExposureEvents: false silences exposures", async () => {

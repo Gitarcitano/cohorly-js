@@ -1,5 +1,7 @@
 export {
   CohorlyClient,
+  EXPOSURE_DEDUP_TTL_MS,
+  MAX_PERSISTED_EXPOSURES,
   MAX_BREADCRUMB_MESSAGE_LENGTH,
   MAX_BREADCRUMBS,
 } from "./client.js";

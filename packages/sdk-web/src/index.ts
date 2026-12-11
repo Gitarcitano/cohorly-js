@@ -87,8 +87,9 @@ export interface CohorlyWebOptions {
   loadFeatureFlags?: boolean;
   /**
    * Track a `$feature_flag_called` event the first time each flag key/value is
-   * read via `getFeatureFlag()`/`isFeatureEnabled()`. Deduped per identity
-   * session (cleared on identify()/reset()). Default true.
+   * read via `getFeatureFlag()`/`isFeatureEnabled()`. Deduped per (flag, value,
+   * id) for 24 hours in localStorage, so a reload does not re-send it
+   * (cleared on identify()/reset()). Default true.
    */
   sendExposureEvents?: boolean;
   /**

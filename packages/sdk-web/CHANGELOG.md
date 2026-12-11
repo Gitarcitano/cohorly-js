@@ -1,5 +1,13 @@
 # @cohorly/web
 
+## 0.8.1
+
+### Patch Changes
+
+- 22b1a63: Reloading the page no longer re-sends `$feature_flag_called` within 24 hours for the same flag, value, evaluation reason and id; a reason change (for example an experiment starting) always sends. A read while opted out no longer marks the exposure as sent. `identify()` and `reset()` still release it.
+- Updated dependencies [22b1a63]
+  - @cohorly/core@0.7.1
+
 ## 0.8.0
 
 ### Minor Changes

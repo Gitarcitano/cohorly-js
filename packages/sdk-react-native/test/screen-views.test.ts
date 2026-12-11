@@ -142,7 +142,7 @@ describe("trackScreenViews with trackNavigation", () => {
     client.register({ plan: "pro" });
     const nav = makeNav({ name: "Home", key: "h1" });
     trackNavigation(nav.ref);
-    nav.go({ name: "Order", key: "o1", params: { email: "jane@example.com", orderId: 991 } });
+    nav.go({ name: "Order", key: "o1", params: { email: "jane@example.com", orderId: "ORDER_PARAM_SENTINEL" } });
     const all = await sent(client, requests);
     const events = all.filter((e) => e.event === "$screen");
     expect(events).toHaveLength(2);
@@ -151,7 +151,7 @@ describe("trackScreenViews with trackNavigation", () => {
     expect(events[1].properties.plan).toBe("pro");
     expect(events[1].properties.distinct_id).toBe(client.getDistinctId());
     expect(JSON.stringify(events)).not.toContain("jane@example.com");
-    expect(JSON.stringify(events)).not.toContain("991");
+    expect(JSON.stringify(events)).not.toContain("ORDER_PARAM_SENTINEL");
     expect(Object.keys(events[1].properties)).not.toContain("params");
     expect(Object.keys(events[1].properties)).not.toContain("orderId");
   });

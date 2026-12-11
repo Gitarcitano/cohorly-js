@@ -188,6 +188,40 @@ describe("local evaluation routing", () => {
     expect(posts[1].body).toEqual({ distinct_id: "u1", flag_keys: ["mystery"] });
   });
 
+  it.each([
+    { kind: "holdout", mark: "$holdout:7", reason: "holdout:7" },
+    { kind: "layer", mark: "$layer:3", reason: "layer:3" },
+  ])("falls back remotely for a flag in a $kind and exposes the $kind mark (ADR-0022)", async ({ mark, reason }) => {
+    // The server marks such a flag not locally evaluable; a retained or
+    // excluded user gets the control answer from /flags/evaluate.
+    const reserved = def({
+      variants: [
+        { key: "control", rolloutPct: 50 },
+        { key: "treat", rolloutPct: 50 },
+      ],
+      localEvaluable: false,
+    });
+    const { client, posts, tracked } = makeClient({
+      flags: [reserved],
+      remote: {
+        checkout: { enabled: false, variant: mark, payload: null, reason },
+      },
+    });
+    await client.flagDefinitionsReady;
+    expect(
+      await client.flags.isFeatureEnabled("checkout", "u1", { sendExposureEvent: true }),
+    ).toBe(false);
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body).toEqual({ distinct_id: "u1", flag_keys: ["checkout"] });
+    await client.flush();
+    const [event] = trackBodies(tracked).flat() as {
+      event: string;
+      properties: Record<string, unknown>;
+    }[];
+    expect(event.event).toBe("$feature_flag_called");
+    expect(event.properties.$feature_flag_response).toBe(mark);
+  });
+
   it("getAllFlags merges local results with a remote leg for the rest", async () => {
     const cohortFlag = def({
       key: "vip",

@@ -1,5 +1,11 @@
 # @cohorly/core
 
+## 0.7.1
+
+### Patch Changes
+
+- 22b1a63: `$feature_flag_called` dedup is persisted for 24 hours per (flag, value, evaluation reason, id), so a new client over the same storage does not re-send it, while a reason change (for example an experiment starting) always sends. A read while opted out no longer marks the exposure as sent. `identify()` and `reset()` still release it.
+
 ## 0.7.0
 
 ### Minor Changes

@@ -6,8 +6,8 @@
 // editable TextView) and password fields are always masked (no option to turn it off);
 // images follow maskAllImages only and are JPEG with a data: prefix; background colors are
 // also read through wrappers, ripples, state lists and ColorStateLists, and sampled from a
-// drawable of unknown type; a GradientDrawable's stroke is the border (read by reflection,
-// VEL-2174); the no-capture tag turns a whole subtree into one placeholder and
+// drawable of unknown type; a GradientDrawable's stroke is the border (read from a small
+// bitmap it is drawn into, VEL-2174); the no-capture tag turns a whole subtree into one placeholder and
 // contentDescription is never read; a FLAG_SECURE window is one placeholder; Compose from its
 // semantics (ComposeWireframes.kt, not in PostHog); no Spinner options, no compound drawables.
 
@@ -17,7 +17,6 @@ import android.annotation.TargetApi
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.AnimatedVectorDrawable
@@ -59,7 +58,6 @@ import com.cohorly.android.replay.internal.drawInto
 import com.cohorly.android.replay.rr.RRStyle
 import com.cohorly.android.replay.rr.RRWireframe
 import java.io.ByteArrayOutputStream
-import java.lang.reflect.Field
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
@@ -101,24 +99,67 @@ internal data class FoundGradient(val drawable: GradientDrawable, val inset: Boo
 internal class GradientStroke(val widthPx: Float, val color: Int)
 
 /**
- * Reads a [GradientDrawable]'s stroke, which has no public getter: the
- * private `mStrokePaint` field (null when no stroke was set), resolved once.
- * Null when there is none or the field cannot be read (renamed, or refused by
- * the hidden API checks); never throws.
+ * Reads a [GradientDrawable]'s stroke through public API only (it has no getter
+ * and its private field is off limits to StrictMode's non-SDK check): draws a
+ * copy with a transparent fill and square corners 1:1 into a small bitmap and
+ * reads the border from the pixels. One instance per builder; the bitmap is
+ * created once and reused, never cached across reads. Main thread only.
+ *
+ * The color is the pixel at column 0 of a row that has stroke, and the width
+ * the count of non-transparent pixels from that edge on that row. Rows are
+ * tried from the middle outwards, and a row only counts outside the top and
+ * bottom sides (as deep as the width it gives), so a dashed stroke is read in
+ * a dash of the left side and never along the top or bottom one. A
+ * semitransparent color comes back un-premultiplied, within 1 per channel.
+ *
+ * Null when: the drawable has no constant state to copy; no row qualifies
+ * (no stroke, width 0, transparent color, a dashed left side that is all gap,
+ * or a stroke [STROKE_SAMPLE_PX] / 2 px wide or more, whose width cannot be
+ * told from a fill). Never throws: any Throwable is null.
  */
-internal object GradientStrokeReader {
-    private val strokePaint: Field? by lazy {
-        try {
-            GradientDrawable::class.java.getDeclaredField("mStrokePaint").apply { isAccessible = true }
-        } catch (_: Throwable) {
-            null
-        }
+internal class GradientStrokeSampler {
+    private val bitmap: Bitmap by lazy {
+        Bitmap.createBitmap(STROKE_SAMPLE_PX, STROKE_SAMPLE_PX, Bitmap.Config.ARGB_8888)
     }
+    private val pixels = IntArray(STROKE_SAMPLE_PX * STROKE_SAMPLE_PX)
 
     fun read(drawable: GradientDrawable): GradientStroke? = try {
-        (strokePaint?.get(drawable) as? Paint)?.let { GradientStroke(it.strokeWidth, it.color) }
+        sample(drawable)
     } catch (_: Throwable) {
         null
+    }
+
+    private fun sample(drawable: GradientDrawable): GradientStroke? {
+        val copy = drawable.constantState?.newDrawable()?.mutate() as? GradientDrawable ?: return null
+        copy.state = drawable.state
+        copy.setColor(Color.TRANSPARENT)
+        copy.cornerRadius = 0f
+        copy.setBounds(0, 0, STROKE_SAMPLE_PX, STROKE_SAMPLE_PX)
+        bitmap.eraseColor(Color.TRANSPARENT)
+        bitmap.drawInto { copy.draw(it) }
+        bitmap.getPixels(pixels, 0, STROKE_SAMPLE_PX, 0, 0, STROKE_SAMPLE_PX, STROKE_SAMPLE_PX)
+        for (offset in 0 until STROKE_SAMPLE_PX) {
+            val row = STROKE_SAMPLE_PX / 2 + if (offset % 2 == 0) offset / 2 else -(offset + 1) / 2
+            val width = edgeRun(row)
+            val outsideTopAndBottom = row >= width && row < STROKE_SAMPLE_PX - width
+            if (width in 1 until STROKE_SAMPLE_PX / 2 && outsideTopAndBottom) {
+                return GradientStroke(width.toFloat(), pixels[row * STROKE_SAMPLE_PX])
+            }
+        }
+        return null
+    }
+
+    /** How many pixels of [row] are not transparent, from column 0. */
+    private fun edgeRun(row: Int): Int {
+        val first = row * STROKE_SAMPLE_PX
+        var width = 0
+        while (width < STROKE_SAMPLE_PX && Color.alpha(pixels[first + width]) > 0) width++
+        return width
+    }
+
+    private companion object {
+        /** Side of the bitmap a stroke is read from, in px (not [WireframeBuilder.SAMPLE_SIDE], the unknown drawable's). */
+        const val STROKE_SAMPLE_PX = 64
     }
 }
 
@@ -145,9 +186,12 @@ internal class WireframeBuilder(
     private val maskAllImages: Boolean,
     private val compose: ComposeDetector = ComposeDetector.Default,
     private var composeNodes: ComposeNodeSource? = null,
-    /** A background gradient's stroke, the wireframe's border; tests replace it. */
-    private val strokeOf: (GradientDrawable) -> GradientStroke? = GradientStrokeReader::read,
+    /** A background gradient's stroke, the wireframe's border; null reads it from pixels, tests replace it. */
+    strokeOf: ((GradientDrawable) -> GradientStroke?)? = null,
 ) {
+    private val strokeSampler = GradientStrokeSampler()
+    private val strokeOf: (GradientDrawable) -> GradientStroke? = strokeOf ?: strokeSampler::read
+
     /** px per dp, set before each capture (it follows the display settings). */
     var density: Float = 1f
 

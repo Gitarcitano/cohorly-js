@@ -57,6 +57,7 @@ const KEYS = {
   aeLastVersion: "cohorly:ae_last_version",
   flags: "cohorly:flags",
   optOut: "cohorly:opt_out",
+  exposures: "cohorly:exposures",
   nativeCrash: "cohorly:native_crash",
 } as const;
 
@@ -73,6 +74,18 @@ interface FlagsCache {
   distinct_id: string;
   flags: Record<string, FlagResult>;
   stored_at?: number;
+}
+
+/** A (flag, value, reason, id) exposure already sent is not re-sent for this long. */
+export const EXPOSURE_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
+/** Persisted exposure records kept; the oldest sent is dropped first. */
+export const MAX_PERSISTED_EXPOSURES = 500;
+
+/** Persisted exposure dedup, scoped by `distinct_id`; `entries` are
+ * `[key:value, sentAt]` pairs, oldest first. */
+interface ExposureRecord {
+  distinct_id: string;
+  entries: [string, number][];
 }
 
 const DEFAULT_FLUSH_INTERVAL = 5000;
@@ -268,9 +281,11 @@ export class CohorlyClient {
   private readonly sendExposureEvents: boolean;
   /** `trackScreenViews` init option: `trackNavigation` sends `$screen`. */
   private readonly trackScreenViews: boolean;
-  /** Exposures already tracked this identity session, keyed
-   * `${key}:${String(value)}`. In memory only, cleared on identify()/reset(). */
-  private readonly exposedFlags = new Set<string>();
+  /** Exposures already sent for the current id, keyed
+   * `${key}:${String(value)}` -> sent-at ms, oldest first. Persisted under
+   * `cohorly:exposures`, honored for EXPOSURE_DEDUP_TTL_MS, cleared on
+   * identify()/reset(). */
+  private readonly exposedFlags = new Map<string, number>();
 
   /** Resolves once persisted state (distinct id, super props, queued events)
    * has been loaded from storage. Tests can await this for determinism. */
@@ -852,6 +867,7 @@ export class CohorlyClient {
       storedEngageQueue,
       storedFlags,
       storedOptOut,
+      storedExposures,
     ] = await Promise.all([
       this.storage.getItem(KEYS.distinctId),
       this.storage.getItem(KEYS.anonymous),
@@ -861,6 +877,7 @@ export class CohorlyClient {
       this.storage.getItem(KEYS.engageQueue),
       this.storage.getItem(KEYS.flags),
       this.storage.getItem(KEYS.optOut),
+      this.storage.getItem(KEYS.exposures).catch(() => null),
     ]);
 
     // The identity before any identify()/reset(), for exceptions captured
@@ -983,6 +1000,8 @@ export class CohorlyClient {
     // Opted out (flag applied above): whatever a crash left in the queues
     // was just restored from storage and must not ship.
     if (this.optedOut) this.discardPendingData();
+
+    if (!identityOp) this.adoptPersistedExposures(storedExposures);
 
     // Flags evaluated for an identity other than the one resolved above
     // (e.g. a reload that completed against the transient constructor id
@@ -1509,7 +1528,7 @@ export class CohorlyClient {
     // and let the new identity record its own exposures. The persisted entry
     // is removed under every policy - identity hygiene, not flag serving.
     this.clearFlagState();
-    this.exposedFlags.clear();
+    this.clearExposures();
     void this.storage.removeItem(KEYS.flags);
     void this.reloadFeatureFlags();
     this.syncNativeCrashConfig();
@@ -1587,7 +1606,7 @@ export class CohorlyClient {
     // to the new anonymous id, so drop them and remove the persisted cache
     // (under every policy) before the refresh.
     this.clearFlagState();
-    this.exposedFlags.clear();
+    this.clearExposures();
     void this.storage.removeItem(KEYS.flags);
     void this.reloadFeatureFlags();
     this.syncNativeCrashConfig();
@@ -1720,7 +1739,7 @@ export class CohorlyClient {
     const flag = this.flags[key];
     if (!flag) return fallback;
     const value = flag.variant ?? flag.enabled;
-    this.trackExposure(key, value);
+    this.trackExposure(key, value, flag.reason);
     return value;
   }
 
@@ -1732,7 +1751,7 @@ export class CohorlyClient {
   isFeatureEnabled(key: string, fallback = false): boolean {
     const flag = this.flags[key];
     if (!flag) return fallback;
-    this.trackExposure(key, flag.variant ?? flag.enabled);
+    this.trackExposure(key, flag.variant ?? flag.enabled, flag.reason);
     return flag.enabled;
   }
 
@@ -1763,7 +1782,7 @@ export class CohorlyClient {
       };
     }
     const value = flag.variant ?? flag.enabled;
-    this.trackExposure(key, value);
+    this.trackExposure(key, value, flag.reason);
     const details: FlagDetails = {
       key,
       value,
@@ -1783,21 +1802,35 @@ export class CohorlyClient {
   }
 
   /**
-   * Emits `$feature_flag_called` once per (key, value) per identity session.
+   * Emits `$feature_flag_called` once per (key, value, reason, id) per
+   * EXPOSURE_DEDUP_TTL_MS, surviving an app restart (persisted dedup).
    * Only a read of a loaded, known flag is an exposure - the fallback
    * returned for an unknown key or before load is a default, not an
    * exposure. The event always carries `$feature_flag_source` (the same
    * "network"/"persistence" provenance as getFeatureFlagDetails), and for
    * persistence-sourced values also `$feature_flag_ttl_ms` and - when the
    * served cache carries `stored_at` - `$feature_flag_persisted_at`. Dedup
-   * is by (key, value): the same value served first from persistence and
-   * later from network is not re-emitted.
+   * is by (key, value, reason): the same triple served first from persistence
+   * and later from network is not re-emitted, but a reason change always is.
    */
-  private trackExposure(key: string, value: boolean | string): void {
-    if (!this.sendExposureEvents || !this.flagsLoaded) return;
-    const dedupKey = `${key}:${String(value)}`;
-    if (this.exposedFlags.has(dedupKey)) return;
-    this.exposedFlags.add(dedupKey);
+  private trackExposure(
+    key: string,
+    value: boolean | string,
+    reason: string | undefined,
+  ): void {
+    // Opted out: nothing is sent, so nothing is marked as sent either.
+    if (!this.sendExposureEvents || !this.flagsLoaded || this.optedOut) return;
+    const dedupKey = `${key}\u001f${String(value)}\u001f${reason ?? ""}`;
+    const now = Date.now();
+    const sentAt = this.exposedFlags.get(dedupKey);
+    if (
+      sentAt !== undefined &&
+      now >= sentAt &&
+      now - sentAt <= EXPOSURE_DEDUP_TTL_MS
+    ) {
+      return;
+    }
+    this.recordExposure(dedupKey, now);
     this.track("$feature_flag_called", {
       $feature_flag: key,
       $feature_flag_response: value,
@@ -1812,6 +1845,89 @@ export class CohorlyClient {
           }
         : {}),
     });
+  }
+
+  private pruneExposures(now: number): void {
+    for (const [k, sentAt] of this.exposedFlags) {
+      if (now < sentAt || now - sentAt > EXPOSURE_DEDUP_TTL_MS) {
+        this.exposedFlags.delete(k);
+      }
+    }
+    while (this.exposedFlags.size > MAX_PERSISTED_EXPOSURES) {
+      const oldest = this.exposedFlags.keys().next().value;
+      if (oldest === undefined) break;
+      this.exposedFlags.delete(oldest);
+    }
+  }
+
+  private recordExposure(dedupKey: string, now: number): void {
+    this.exposedFlags.delete(dedupKey);
+    this.exposedFlags.set(dedupKey, now);
+    this.pruneExposures(now);
+    // Before hydrate() the stored record is not read yet: writing now would
+    // overwrite it, so the entry waits in memory and is merged and persisted
+    // by hydrate().
+    if (!this.hydrated) return;
+    this.persistExposures();
+  }
+
+  private persistExposures(): void {
+    try {
+      const record: ExposureRecord = {
+        distinct_id: this.distinctId,
+        entries: [...this.exposedFlags],
+      };
+      void Promise.resolve(
+        this.storage.setItem(KEYS.exposures, JSON.stringify(record)),
+      ).catch(() => {});
+    } catch {
+      // Best effort: the in-memory dedup still applies.
+    }
+  }
+
+  private clearExposures(): void {
+    this.exposedFlags.clear();
+    try {
+      void Promise.resolve(this.storage.removeItem(KEYS.exposures)).catch(() => {});
+    } catch {
+      // Best effort.
+    }
+  }
+
+  /** Merges the stored record under the exposures already recorded this
+   * session (they are newer). A missing, foreign-id or corrupt record is
+   * ignored. */
+  private adoptPersistedExposures(raw: string | null): void {
+    let adopted = false;
+    if (raw) {
+      try {
+        const record = JSON.parse(raw) as Partial<ExposureRecord> | null;
+        if (
+          record &&
+          record.distinct_id === this.distinctId &&
+          Array.isArray(record.entries)
+        ) {
+          const early = new Map(this.exposedFlags);
+          this.exposedFlags.clear();
+          const entries = record.entries
+            .filter(
+              (e): e is [string, number] =>
+                Array.isArray(e) && typeof e[0] === "string" && Number.isFinite(e[1]),
+            )
+            .sort((a, b) => a[1] - b[1]);
+          for (const [k, sentAt] of entries) this.exposedFlags.set(k, sentAt);
+          for (const [k, sentAt] of early) {
+            this.exposedFlags.delete(k);
+            this.exposedFlags.set(k, sentAt);
+          }
+          adopted = true;
+        }
+      } catch {
+        // Corrupt record: start from the in-memory entries only.
+      }
+    }
+    this.pruneExposures(Date.now());
+    if (adopted || this.exposedFlags.size > 0) this.persistExposures();
   }
 
   getFeatureFlagPayload(key: string): unknown | null {
