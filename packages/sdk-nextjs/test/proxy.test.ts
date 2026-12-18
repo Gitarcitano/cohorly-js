@@ -25,6 +25,26 @@ afterEach(() => {
 });
 
 describe("createCohorlyProxy", () => {
+  it("omits Origin upstream when the browser sends none", async () => {
+    const mock = fetchMock();
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000" });
+    await POST(post("/api/cohorly/track", {}));
+    expect(mock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      headers: expect.not.objectContaining({ origin: expect.anything() }),
+    }));
+  });
+
+  it.each(["track", "engage", "alias", "flags/evaluate", "replay"])("forwards Origin for %s", async (route) => {
+    const mock = fetchMock();
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000" });
+    const request = post(`/api/cohorly/${route}`, {});
+    request.headers.set("origin", "https://app.example.com");
+    await POST(request);
+    expect(mock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      headers: expect.objectContaining({ origin: "https://app.example.com" }),
+    }));
+  });
+
   it("forwards /flags/evaluate upstream, matching the two-segment path", async () => {
     const mock = fetchMock({ flags: { banner: { enabled: true } } });
     const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000" });
@@ -363,6 +383,94 @@ describe("deviceCookie on", () => {
     expect(crossSite.status).toBe(403);
     expect(crossSite.headers.get("set-cookie")).toBeNull();
     expect(mock).not.toHaveBeenCalled();
+  });
+});
+
+describe("deviceCookie from another site", () => {
+  // What an attacker page's auto-submitted `<form method=POST
+  // enctype=text/plain>` sends: a JSON body, no cookie under SameSite=Lax.
+  const planted = [{ event: "e", properties: { distinct_id: "planted-1", $device_id: "planted-1" } }];
+  const track = (headers: Record<string, string>) =>
+    postWith("/api/cohorly/track", planted, { "content-type": "text/plain", ...headers });
+
+  it("forwards a cross-site /track but never answers it with Set-Cookie", async () => {
+    const mock = fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    for (const headers of [
+      { "sec-fetch-site": "cross-site" },
+      { "sec-fetch-site": "same-site" },
+      { origin: "https://evil.example" },
+      { origin: "null" },
+    ]) {
+      const res = await POST(track(headers));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("set-cookie")).toBeNull();
+    }
+    expect(mock).toHaveBeenCalledTimes(4);
+    expect(upstreamBody(mock)).toEqual(planted);
+  });
+
+  it("still sets the cookie for the page's own requests, sendBeacon's text/plain included", async () => {
+    fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    for (const headers of [
+      { "sec-fetch-site": "same-origin" },
+      { origin: "https://app.example.com" },
+      {},
+    ]) {
+      const res = await POST(track(headers));
+      expect(res.headers.get("set-cookie")).toContain("cohorly_device_id=planted-1");
+    }
+  });
+
+  it("does not overwrite an existing cookie from a cross-site request", async () => {
+    fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    // The browser holds cohorly_device_id=legit-1 but sends no cookie cross-site.
+    const res = await POST(track({ "sec-fetch-site": "cross-site", origin: "https://evil.example" }));
+    expect(res.headers.get("set-cookie")).toBeNull();
+    const reset = await POST(
+      postWith("/api/cohorly/device/reset", { device_id: "planted-2" }, { origin: "https://evil.example" }),
+    );
+    expect(reset.status).toBe(403);
+    expect(reset.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("matches Origin against the host the browser addressed, behind a proxy", async () => {
+    fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({ apiHost: "http://localhost:4000", deviceCookie: true });
+    // TLS ends at the proxy: the handler sees http://internal:3000, the browser used https://app.example.com.
+    const behind = (headers: Record<string, string>) =>
+      postWith("/api/cohorly/track", planted, { "content-type": "text/plain", ...headers }, "http://internal:3000");
+    const own = await POST(behind({ origin: "https://app.example.com", "x-forwarded-host": "app.example.com" }));
+    expect(own.headers.get("set-cookie")).toContain("cohorly_device_id=planted-1");
+    const other = await POST(behind({ origin: "https://evil.example", "x-forwarded-host": "app.example.com" }));
+    expect(other.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("lets same-site subdomains write a cookie shared through `domain`", async () => {
+    fetchMock({ status: 1 });
+    const { POST } = createCohorlyProxy({
+      apiHost: "http://localhost:4000",
+      deviceCookie: { domain: ".example.com" },
+    });
+    expect(
+      (await POST(track({ "sec-fetch-site": "same-site", origin: "https://www.example.com" }))).headers.get(
+        "set-cookie",
+      ),
+    ).toContain("Domain=.example.com");
+    // same-site from a sibling outside `domain`, or with no Origin to tell which one: refused.
+    expect(
+      (await POST(track({ "sec-fetch-site": "same-site", origin: "https://evil.other.example" }))).headers.get(
+        "set-cookie",
+      ),
+    ).toBeNull();
+    expect((await POST(track({ "sec-fetch-site": "same-site" }))).headers.get("set-cookie")).toBeNull();
+    expect((await POST(track({ origin: "https://www.example.com" }))).headers.get("set-cookie")).toContain(
+      "cohorly_device_id=planted-1",
+    );
+    expect((await POST(track({ origin: "https://example.com.evil.example" }))).headers.get("set-cookie")).toBeNull();
+    expect((await POST(track({ "sec-fetch-site": "cross-site" }))).headers.get("set-cookie")).toBeNull();
   });
 });
 

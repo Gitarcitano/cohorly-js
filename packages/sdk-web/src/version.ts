@@ -4,4 +4,4 @@
  * and bundler-friendly. Synced with package.json "version" at release time
  * by scripts/sync-versions.mjs.
  */
-export const VERSION = "0.8.1";
+export const VERSION = "0.8.2";

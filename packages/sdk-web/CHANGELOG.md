@@ -1,5 +1,11 @@
 # @cohorly/web
 
+## 0.8.2
+
+### Patch Changes
+
+- e53ac0b: Keep a session replay chunk refused with 403 (origin not allowed) and retry it at the maximum backoff, like a 401, instead of dropping it.
+
 ## 0.8.1
 
 ### Patch Changes

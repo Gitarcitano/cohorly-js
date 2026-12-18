@@ -56,7 +56,9 @@ export interface CohorlyProxyOptions {
    * When on, `/track` sets the cookie from the first valid `$device_id`,
    * anonymous events and `/alias` reuse the cookie's id when the browser
    * lost its storage, `GET /device` reads it and `POST /device/reset`
-   * rotates or clears it (`syncDeviceCookie` in `@cohorly/web`). The
+   * rotates or clears it (`syncDeviceCookie` in `@cohorly/web`). Only a
+   * request from the page's own origin (`Sec-Fetch-Site`, else `Origin`)
+   * gets a `Set-Cookie`; with `domain`, also its same-site subdomains. The
    * incoming `Cookie` header is never forwarded upstream.
    */
   deviceCookie?: boolean | CohorlyDeviceCookieOptions;
@@ -157,6 +159,55 @@ function serializeDeviceCookie(
   return parts.join("; ");
 }
 
+/**
+ * Whether this request may write the device cookie. A page on another site
+ * can POST here (a `<form enctype="text/plain">` parses as JSON) and, under
+ * `SameSite=Lax`, that request carries no cookie, so answering it with
+ * `Set-Cookie` would let the other site plant or overwrite the device id.
+ *
+ * - `Sec-Fetch-Site`: `same-origin` and `none` (typed URL, bookmark) may
+ *   write; `cross-site` never; `same-site` (a sibling subdomain) only when
+ *   the cookie has a `domain` AND the `Origin` header names a host under it
+ *   (`same-site` alone does not say which subdomain sent it). A host-only
+ *   cookie has no legitimate same-site writer.
+ * - No `Sec-Fetch-Site` (older browsers): the `Origin` header, when sent,
+ *   must name this request's own host (compared by hostname with the
+ *   `X-Forwarded-Host`/`Host` the browser addressed, so a proxy that
+ *   terminates TLS or rewrites the internal URL does not refuse the site
+ *   itself), or a host under `domain` when set; `Origin: null` never writes.
+ *   No header at all: allowed (not a browser that would send a cross-site
+ *   form without either).
+ */
+function mayWriteDeviceCookie(request: Request, cookie: ResolvedDeviceCookie): boolean {
+  const site = request.headers.get("sec-fetch-site");
+  if (site === "same-origin" || site === "none") return true;
+  if (site !== null && site !== "same-site") return false;
+  if (site === "same-site" && cookie.domain === undefined) return false;
+  const origin = request.headers.get("origin");
+  if (origin === null) return site === null;
+  let host: string;
+  try {
+    host = new URL(origin).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (site === null && host === ownHostname(request)) return true;
+  if (cookie.domain === undefined) return false;
+  const domain = cookie.domain.replace(/^\./, "").toLowerCase();
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+/** The hostname the browser addressed: first `X-Forwarded-Host`, else `Host`, else the URL. */
+function ownHostname(request: Request): string | undefined {
+  const raw =
+    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || request.headers.get("host")?.trim();
+  try {
+    return (raw ? new URL(`http://${raw}`) : new URL(request.url)).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
 /** Anything with a `get(name)` like Next's `cookies()` store. */
 export interface CookieStoreLike {
   get(name: string): { value?: string } | string | undefined | null;
@@ -235,7 +286,7 @@ export function createCohorlyProxy(options: CohorlyProxyOptions = {}): CohorlyPr
 
   async function deviceReset(request: Request, cookie: ResolvedDeviceCookie): Promise<Response> {
     // Only the page's own script may rotate the cookie.
-    if (request.headers.get("sec-fetch-site") === "cross-site") {
+    if (!mayWriteDeviceCookie(request, cookie)) {
       return json(403, { error: "cross-site device reset refused" });
     }
     let body: unknown;
@@ -288,7 +339,7 @@ export function createCohorlyProxy(options: CohorlyProxyOptions = {}): CohorlyPr
           body = rewritten.body;
           setCookieFrom = target === "track" ? rewritten.deviceId : null;
         }
-        upstream = await forwardJson(body, `${apiHost}/${target}`, target, options.token);
+        upstream = await forwardJson(body, `${apiHost}/${target}`, target, options.token, request.headers.get("origin"));
       }
     } catch {
       return new Response(JSON.stringify({ error: "cohorly upstream unreachable" }), {
@@ -307,10 +358,13 @@ export function createCohorlyProxy(options: CohorlyProxyOptions = {}): CohorlyPr
     // Only attach Set-Cookie when the browser did not already present a valid
     // device cookie and upstream accepted. Skipping it when `cookieId` was set
     // prevents a slow pre-reset /track response from restoring an old id after
-    // /device/reset rotated or cleared the cookie.
+    // /device/reset rotated or cleared the cookie. A request another site
+    // sent never gets one (`mayWriteDeviceCookie`); its event is still
+    // forwarded.
     if (
       deviceCookie &&
       cookieId === null &&
+      mayWriteDeviceCookie(request, deviceCookie) &&
       setCookieFrom !== null &&
       upstream.status >= 200 &&
       upstream.status < 300
@@ -409,12 +463,13 @@ async function forwardJson(
   url: string,
   target: string,
   token: string | undefined,
+  origin: string | null,
 ): Promise<Response> {
   let body = rawBody;
   if (token) body = injectToken(body, target, token);
   return fetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(origin === null ? {} : { origin }) },
     body,
   });
 }
@@ -433,7 +488,7 @@ async function forwardReplay(
 ): Promise<Response> {
   const body = await request.arrayBuffer();
   const headers: Record<string, string> = {};
-  for (const name of ["content-type", "content-encoding", "x-cohorly-token"]) {
+  for (const name of ["content-type", "content-encoding", "x-cohorly-token", "origin"]) {
     const value = request.headers.get(name);
     if (value !== null) headers[name] = value;
   }

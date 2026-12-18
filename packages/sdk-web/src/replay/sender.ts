@@ -5,8 +5,8 @@
  * when it is queued, from its own session (so chunks queued before a
  * rotation keep their session id and seq). One regular request in flight at
  * a time; the retry policy is the SDK retry contract (429/408/5xx/network:
- * keep and back off honoring Retry-After, 413: split, 400: drop, 401: keep at
- * max backoff), plus 404: replay is not served there, stop for this page.
+ * keep and back off honoring Retry-After, 413: split, 400: drop, 401 and 403 (origin
+ * not allowed): keep at max backoff), plus 404: replay is not served there, stop for this page.
  */
 import { gzipSync, strToU8 } from "fflate";
 import { VERSION } from "../version.js";
@@ -162,7 +162,7 @@ async function classify(res: Response): Promise<Outcome> {
     return { kind: "retry", retryAfterMs };
   }
   if (res.status === 413) return { kind: "split" };
-  if (res.status === 401) return { kind: "retry", max: true };
+  if (res.status === 401 || res.status === 403) return { kind: "retry", max: true };
   if (res.status === 404) return { kind: "gone" };
   if (res.status === 408 || res.status >= 500) return { kind: "retry", retryAfterMs };
   return { kind: "drop" };

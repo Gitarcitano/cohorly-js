@@ -1,5 +1,13 @@
 # @cohorly/nextjs
 
+## 0.4.8
+
+### Patch Changes
+
+- b718b1b: `createCohorlyProxy({ deviceCookie })` no longer answers a request sent by another site with `Set-Cookie`: a cross-site `POST /track` (for example a `<form enctype="text/plain">` posted by an attacker's page) is still forwarded, but can no longer plant or overwrite the `HttpOnly` device cookie. The proxy reads `Sec-Fetch-Site` (same-site writes only when `domain` is set and `Origin` is a host under it) and falls back to comparing the `Origin` host with the host the browser addressed (`X-Forwarded-Host`, else `Host`); `POST /device/reset` follows the same rule.
+- e53ac0b: Forward the browser's Origin header through createCohorlyProxy for JSON requests and replay chunks so projects can enforce allowed domains.
+  - @cohorly/react@0.4.7
+
 ## 0.4.7
 
 ### Patch Changes

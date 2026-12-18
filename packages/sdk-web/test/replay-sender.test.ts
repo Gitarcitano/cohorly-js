@@ -549,8 +549,8 @@ describe("ReplaySender", () => {
       expect(calls.map((c) => c.chunk.seq)).toEqual([0, 1]);
     });
 
-    it("401 keeps the chunk and waits the maximum backoff", async () => {
-      respond = async () => new Response("{}", { status: 401 });
+    it.each([401, 403])("%i keeps the chunk and waits the maximum backoff", async (status) => {
+      respond = async () => new Response("{}", { status });
       const s = sender();
       s.enqueue([chunk(s)]);
       await vi.advanceTimersByTimeAsync(0);

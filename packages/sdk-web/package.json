@@ -1,6 +1,6 @@
 {
   "name": "@cohorly/web",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Browser SDK for Cohorly, hosted product analytics (Mixpanel-style). localStorage persistence, fetch/sendBeacon transport, and SPA pageview autotracking on top of @cohorly/core.",
   "type": "module",
   "main": "dist/index.js",
